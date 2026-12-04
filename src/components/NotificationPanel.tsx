@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react';
+import { memo, useState, useCallback } from 'react';
 import { X, CircleExclamationPoint, CircleCheckBig, TriangleExclamationPoint, Info, ChevronDown, ChevronUp } from 'lucide-react';
 
 export interface Notification {
@@ -15,7 +15,7 @@ interface NotificationPanelProps {
   onClearAll: () => void;
 }
 
-export default function NotificationPanel({ notifications, onDismiss, onClearAll }: NotificationPanelProps) {
+function NotificationPanel({ notifications, onDismiss, onClearAll }: NotificationPanelProps) {
   const [isCollapsed, setIsCollapsed] = useState(false);
 
   if (notifications.length === 0) return null;
@@ -162,3 +162,5 @@ export function useNotifications() {
     clearAllNotifications,
   };
 }
+
+export default memo(NotificationPanel);

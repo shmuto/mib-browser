@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { MibNode } from '../types/mib';
 import TreeNode, { ROW_HEIGHT } from './TreeNode';
 import { FileQuestionMark } from 'lucide-react';
@@ -28,78 +28,87 @@ interface TreeRow {
   level: number;
   hasChildren: boolean;
   isExpanded: boolean;
-  isMatch: boolean;
-  /** OIDs of every node folded into this row (compact mode) */
-  chainOids: string[];
+  /** OIDs of every node folded into this row (null when row is a single node) */
+  chainOids: string[] | null;
+  /** Names of every node folded into this row (null when row is a single node) */
+  chainNames: string[] | null;
 }
 
 /**
  * Flatten the tree into the rows that are currently visible.
  *
  * Only expanded branches are walked, so the cost is proportional to the number
- * of visible rows rather than to the size of the whole tree.
+ * of visible rows rather than to the size of the whole tree. Single-node rows
+ * (most rows, including all leaves) avoid allocating chain arrays, and search
+ * highlight matching is deferred to the small slice of rows inside the viewport.
  */
 function flattenVisibleRows(
   tree: MibNode[],
   expandedOids: Set<string> | undefined,
-  compactMode: boolean,
-  searchQuery: string
+  compactMode: boolean
 ): TreeRow[] {
   const rows: TreeRow[] = [];
-  const lowerQuery = searchQuery ? searchQuery.toLowerCase() : '';
 
   function visit(node: MibNode, level: number) {
-    // In compact mode, fold a chain of single-child nodes into one row
     let last = node;
-    const chainOids = [node.oid];
-    const chainNames = [node.name];
+    let chainOids: string[] | null = null;
+    let chainNames: string[] | null = null;
+    let displayName = node.name;
 
-    if (compactMode) {
+    // In compact mode, fold a chain of single-child nodes into one row
+    if (compactMode && last.children.length === 1) {
+      chainOids = [node.oid];
+      chainNames = [node.name];
       while (last.children.length === 1) {
         last = last.children[0];
         chainOids.push(last.oid);
         chainNames.push(last.name);
       }
+      displayName = chainNames.join(' / ');
     }
 
     const hasChildren = last.children.length > 0;
-    const isExpanded = expandedOids ? expandedOids.has(last.oid) : false;
-
-    let isMatch = false;
-    if (lowerQuery) {
-      for (let i = 0; i < chainOids.length; i++) {
-        if (chainNames[i].toLowerCase().includes(lowerQuery) || chainOids[i].includes(searchQuery)) {
-          isMatch = true;
-          break;
-        }
-      }
-    }
+    const isExpanded = hasChildren && expandedOids ? expandedOids.has(last.oid) : false;
 
     rows.push({
       node: last,
-      displayName: chainNames.length > 1 ? chainNames.join(' / ') : node.name,
+      displayName,
       level,
       hasChildren,
       isExpanded,
-      isMatch,
       chainOids,
+      chainNames,
     });
 
-    if (hasChildren && isExpanded) {
-      for (const child of last.children) {
-        visit(child, level + 1);
+    if (isExpanded) {
+      const children = last.children;
+      for (let i = 0; i < children.length; i++) {
+        visit(children[i], level + 1);
       }
     }
   }
 
-  for (const node of tree) {
-    visit(node, 0);
+  for (let i = 0; i < tree.length; i++) {
+    visit(tree[i], 0);
   }
 
   return rows;
 }
 
-export default function MibTreeView({
+function rowMatchesQuery(row: TreeRow, query: string, lowerQuery: string): boolean {
+  if (!lowerQuery) return false;
+  if (row.chainOids && row.chainNames) {
+    for (let i = 0; i < row.chainOids.length; i++) {
+      if (row.chainNames[i].toLowerCase().includes(lowerQuery) || row.chainOids[i].includes(query)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return row.node.name.toLowerCase().includes(lowerQuery) || row.node.oid.includes(query);
+}
+
+function MibTreeView({
   tree,
   onSelectNode,
   selectedOid,
@@ -111,7 +120,9 @@ export default function MibTreeView({
   emptyHint = 'Upload a new file to get started'
 }: MibTreeViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [scrollTop, setScrollTop] = useState(0);
+  // Quantized to ROW_HEIGHT so scrolling within a single row does not trigger
+  // redundant React re-renders.
+  const [scrollRow, setScrollRow] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
 
   // Fallback expansion state, used only when the parent does not control it
@@ -119,8 +130,8 @@ export default function MibTreeView({
   const effectiveExpandedOids = expandedOids ?? internalExpandedOids;
 
   const rows = useMemo(
-    () => flattenVisibleRows(tree, effectiveExpandedOids, compactMode, searchQuery || ''),
-    [tree, effectiveExpandedOids, compactMode, searchQuery]
+    () => flattenVisibleRows(tree, effectiveExpandedOids, compactMode),
+    [tree, effectiveExpandedOids, compactMode]
   );
 
   const isEmpty = tree.length === 0;
@@ -141,7 +152,8 @@ export default function MibTreeView({
   }, [isEmpty]);
 
   const handleScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
-    setScrollTop(e.currentTarget.scrollTop);
+    const nextRow = Math.floor(e.currentTarget.scrollTop / ROW_HEIGHT);
+    setScrollRow(nextRow);
   }, []);
 
   const handleToggleExpand = useCallback((oid: string, expanded: boolean) => {
@@ -169,12 +181,16 @@ export default function MibTreeView({
 
   // Keep the scroll position valid when the row count shrinks (e.g. collapse all)
   const maxScrollTop = Math.max(0, rows.length * ROW_HEIGHT - viewportHeight);
-  const effectiveScrollTop = Math.min(scrollTop, maxScrollTop);
+  const maxScrollRow = Math.floor(maxScrollTop / ROW_HEIGHT);
+  const effectiveScrollRow = Math.min(scrollRow, maxScrollRow);
 
-  const startIndex = Math.max(0, Math.floor(effectiveScrollTop / ROW_HEIGHT) - OVERSCAN);
+  const startIndex = Math.max(0, effectiveScrollRow - OVERSCAN);
   const visibleCount = Math.ceil((viewportHeight || 600) / ROW_HEIGHT) + OVERSCAN * 2;
   const endIndex = Math.min(rows.length, startIndex + visibleCount);
   const visibleRows = rows.slice(startIndex, endIndex);
+
+  const query = searchQuery || '';
+  const lowerQuery = query ? query.toLowerCase() : '';
 
   if (isEmpty) {
     return (
@@ -201,8 +217,11 @@ export default function MibTreeView({
               level={row.level}
               hasChildren={row.hasChildren}
               isExpanded={row.isExpanded}
-              isSelected={selectedOid !== null && row.chainOids.includes(selectedOid)}
-              isMatch={row.isMatch}
+              isSelected={
+                selectedOid !== null &&
+                (row.chainOids ? row.chainOids.includes(selectedOid) : row.node.oid === selectedOid)
+              }
+              isMatch={rowMatchesQuery(row, query, lowerQuery)}
               onSelect={onSelectNode}
               onToggleExpand={handleToggleExpand}
             />
@@ -212,3 +231,5 @@ export default function MibTreeView({
     </div>
   );
 }
+
+export default memo(MibTreeView);

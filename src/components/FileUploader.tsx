@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { memo, useCallback, useRef, useState } from 'react';
 import { Upload, FileText, LoaderCircle, ClipboardPaste, FolderOpen } from 'lucide-react';
 import toast from 'react-hot-toast';
 import type { UploadResult } from '../types/mib';
@@ -12,6 +12,10 @@ import TextInputModal from './TextInputModal';
 
 interface FileUploaderProps {
   onUpload: (file: File, forceUpload?: boolean, skipReload?: boolean) => Promise<UploadResult>;
+  onUploadBatch?: (
+    files: File[],
+    onProgress?: (processed: number, total: number, currentFile: string) => void
+  ) => Promise<Array<{ file: File; result: UploadResult }>>;
   onUploadFromText?: (content: string, fileName: string) => Promise<UploadResult>;
   onReload?: () => Promise<void>;
   onNotification?: (type: 'error' | 'warning' | 'success' | 'info', title: string, details?: string[]) => void;
@@ -37,7 +41,7 @@ const IDLE_PROGRESS: UploadProgress = {
 // has no typing for it
 const FOLDER_INPUT_PROPS = { webkitdirectory: '', directory: '' } as unknown as React.InputHTMLAttributes<HTMLInputElement>;
 
-export default function FileUploader({ onUpload, onUploadFromText, onReload, onNotification }: FileUploaderProps) {
+function FileUploader({ onUpload, onUploadBatch, onUploadFromText, onReload, onNotification }: FileUploaderProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const [uploadProgress, setUploadProgress] = useState<UploadProgress>(IDLE_PROGRESS);
@@ -77,8 +81,9 @@ export default function FileUploader({ onUpload, onUploadFromText, onReload, onN
     return { file, result };
   }, [onUpload]);
 
-  // Upload files one by one. Only the last file triggers a tree rebuild;
-  // the rest are stored with skipReload so the tree is built once.
+  // Upload files one by one (fallback when onUploadBatch is not provided).
+  // Only the last file triggers a tree rebuild; the rest are stored with
+  // skipReload so the tree is built once.
   const processFiles = useCallback(async (
     files: File[]
   ): Promise<Array<{ file: File; result: UploadResult }>> => {
@@ -206,13 +211,28 @@ export default function FileUploader({ onUpload, onUploadFromText, onReload, onN
         totalFiles: files.length,
       });
 
-      const allResults = await processFiles(files);
+      let allResults: Array<{ file: File; result: UploadResult }>;
+      if (onUploadBatch) {
+        allResults = await onUploadBatch(files, (processedFiles, totalFiles, currentFile) => {
+          setUploadProgress({
+            isUploading: true,
+            isScanning: false,
+            currentFile,
+            processedFiles,
+            totalFiles,
+          });
+        });
+      } else {
+        allResults = await processFiles(files);
 
-      // A successful batch ends in a rebuild, which publishes the new tree and
-      // MIB list on its own. A failure can end the batch before that happens,
-      // leaving earlier files stored but not shown, so reload in that case.
-      if (onReload && allResults.some(({ result }) => !result.success)) {
-        await onReload();
+        // On the sequential fallback path only the last file triggers a rebuild.
+        // If the last file failed while earlier files succeeded, trigger a single
+        // recovery rebuild so those earlier files are not left absent from the tree.
+        const lastResult = allResults[allResults.length - 1];
+        const hadEarlierSuccess = allResults.some(({ result }) => result.success);
+        if (onReload && hadEarlierSuccess && lastResult && !lastResult.result.success) {
+          await onReload();
+        }
       }
 
       // Show summary
@@ -221,7 +241,7 @@ export default function FileUploader({ onUpload, onUploadFromText, onReload, onN
       // Reset upload progress
       setUploadProgress(IDLE_PROGRESS);
     }
-  }, [processFiles, onReload, showUploadSummary]);
+  }, [onUploadBatch, processFiles, onReload, showUploadSummary]);
 
   const handleFileSelect = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
@@ -423,3 +443,5 @@ export default function FileUploader({ onUpload, onUploadFromText, onReload, onN
     </div>
   );
 }
+
+export default memo(FileUploader);

@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { memo, useState, useMemo } from 'react';
 import { TriangleExclamationPoint, X } from 'lucide-react';
 import type { StoredMibData, MibConflict } from '../types/mib';
 import ConfirmModal from './ConfirmModal';
@@ -21,7 +21,7 @@ interface ConflictNotificationPanelProps {
   onDeleteFile: (id: string) => Promise<void>;
 }
 
-export default function ConflictNotificationPanel({ mibs, onDeleteFile }: ConflictNotificationPanelProps) {
+function ConflictNotificationPanel({ mibs, onDeleteFile }: ConflictNotificationPanelProps) {
   const [selectedConflict, setSelectedConflict] = useState<ConflictPair | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<{
     isOpen: boolean;
@@ -265,3 +265,5 @@ export default function ConflictNotificationPanel({ mibs, onDeleteFile }: Confli
     </>
   );
 }
+
+export default memo(ConflictNotificationPanel);

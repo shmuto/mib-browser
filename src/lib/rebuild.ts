@@ -15,7 +15,7 @@ import type {
   ParsedModule,
   TextualConvention,
 } from '../types/mib';
-import { parseMibModule, flattenTree } from './mib-parser';
+import { parseMibModule } from './mib-parser';
 import { MibTreeBuilder } from './mib-tree-builder';
 import { saveMergedTree, clearMergedTree } from './indexeddb';
 
@@ -225,8 +225,6 @@ export async function runRebuild(
     return failed;
   }
 
-  const flatTree = flattenTree(tree);
-
   // Collect the TEXTUAL-CONVENTIONs seen while parsing, including from files
   // excluded from the build, so a type defined in a file with a missing
   // dependency still resolves in the details panel
@@ -241,49 +239,66 @@ export async function runRebuild(
     }
   }
 
-  // Nodes contributed by each file
+  const validMibs = mibs.filter(mib => !errorFiles.has(mib.fileName));
+  const builtModuleByFileName = new Map(modules.map(m => [m.fileName, m]));
+
+  // Group files by module name so duplicate definitions can be compared
+  const mibsByModuleName = new Map<string, RebuildInputMib[]>();
+  const duplicateModuleNames = new Set<string>();
+  for (const mib of validMibs) {
+    const key = mib.mibName ?? '';
+    let group = mibsByModuleName.get(key);
+    if (!group) {
+      group = [];
+      mibsByModuleName.set(key, group);
+    }
+    group.push(mib);
+    if (group.length === 2) {
+      duplicateModuleNames.add(key);
+    }
+  }
+
+  // Single pass over the built tree:
+  // 1. Count nodes contributed by each file
+  // 2. Collect OIDs shared by multiple nodes (for cross-module OID collision reporting)
+  // 3. Index "module::name" -> node ONLY for modules declared by >1 file (needed by conflict reporting)
   const nodeCountByFile = new Map<string, number>();
-  for (const node of flatTree) {
-    if (node.fileName) {
-      nodeCountByFile.set(node.fileName, (nodeCountByFile.get(node.fileName) || 0) + 1);
-    }
-  }
-
-  // Index tree nodes by "module::name" so conflict reporting can look up a
-  // node's OID directly instead of scanning the whole flat tree each time
-  const nodeByModuleAndName = new Map<string, MibNode>();
-  for (const node of flatTree) {
-    const key = `${node.mibName}::${node.name}`;
-    if (!nodeByModuleAndName.has(key)) {
-      nodeByModuleAndName.set(key, node);
-    }
-  }
-
-  // Nodes sharing one OID under different names.
-  //
-  // Two files that declare the same module are compared field by field further
-  // down, but two *different* modules landing on the same OID were not compared
-  // at all: the tree simply carried both, and since a node is identified by its
-  // OID they expand and highlight together, with nothing to say why. A rename
-  // between two revisions of a vendor MIB is the usual cause.
-  // Only the OIDs that actually repeat are collected into a group; the rest of
-  // the tree costs one map entry each, the same as the index above.
   const firstNodeByOid = new Map<string, MibNode>();
   const sharedOids = new Map<string, MibNode[]>();
-  for (const node of flatTree) {
-    if (!node.fileName) continue;
+  const nodeByModuleAndName = duplicateModuleNames.size > 0 ? new Map<string, MibNode>() : null;
 
-    const first = firstNodeByOid.get(node.oid);
-    if (!first) {
-      firstNodeByOid.set(node.oid, node);
-      continue;
+  const stack: MibNode[] = [];
+  for (let i = tree.length - 1; i >= 0; i--) stack.push(tree[i]);
+
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+
+    if (node.fileName) {
+      nodeCountByFile.set(node.fileName, (nodeCountByFile.get(node.fileName) || 0) + 1);
+
+      const first = firstNodeByOid.get(node.oid);
+      if (!first) {
+        firstNodeByOid.set(node.oid, node);
+      } else {
+        const group = sharedOids.get(node.oid);
+        if (group) {
+          group.push(node);
+        } else {
+          sharedOids.set(node.oid, [first, node]);
+        }
+      }
     }
 
-    const group = sharedOids.get(node.oid);
-    if (group) {
-      group.push(node);
-    } else {
-      sharedOids.set(node.oid, [first, node]);
+    if (nodeByModuleAndName && node.mibName && duplicateModuleNames.has(node.mibName)) {
+      const key = `${node.mibName}::${node.name}`;
+      if (!nodeByModuleAndName.has(key)) {
+        nodeByModuleAndName.set(key, node);
+      }
+    }
+
+    const children = node.children;
+    for (let i = children.length - 1; i >= 0; i--) {
+      stack.push(children[i]);
     }
   }
 
@@ -331,16 +346,16 @@ export async function runRebuild(
     return `${count} could not be placed: no node named ${shown}${rest} was found`;
   };
 
-  const validMibs = mibs.filter(mib => !errorFiles.has(mib.fileName));
-  const builtModuleByFileName = new Map(modules.map(m => [m.fileName, m]));
-
-  // Group files by module name so duplicate definitions can be compared
-  const mibsByModuleName = new Map<string, RebuildInputMib[]>();
-  for (const mib of validMibs) {
-    const key = mib.mibName ?? '';
-    if (!mibsByModuleName.has(key)) mibsByModuleName.set(key, []);
-    mibsByModuleName.get(key)!.push(mib);
-  }
+  // Pre-index objects by name for modules that appear in multiple files
+  const objectsByFile = new Map<string, Map<string, ParsedModule['objects'][number]>>();
+  const getObjectsMap = (fileName: string, mod: ParsedModule) => {
+    let map = objectsByFile.get(fileName);
+    if (!map) {
+      map = new Map(mod.objects.map(o => [o.name, o]));
+      objectsByFile.set(fileName, map);
+    }
+    return map;
+  };
 
   for (const mib of validMibs) {
     const conflicts: MibConflict[] = [];
@@ -351,14 +366,15 @@ export async function runRebuild(
       const thisModule = builtModuleByFileName.get(mib.fileName);
 
       if (thisModule) {
+        const thisObjects = getObjectsMap(mib.fileName, thisModule);
+
         for (const otherMib of sameModuleMibs) {
           if (otherMib.id === mib.id) continue;
 
           const otherModule = builtModuleByFileName.get(otherMib.fileName);
           if (!otherModule) continue;
 
-          const thisObjects = new Map(thisModule.objects.map(o => [o.name, o]));
-          const otherObjects = new Map(otherModule.objects.map(o => [o.name, o]));
+          const otherObjects = getObjectsMap(otherMib.fileName, otherModule);
 
           for (const [name, thisObj] of thisObjects) {
             const otherObj = otherObjects.get(name);
@@ -381,7 +397,7 @@ export async function runRebuild(
             }
 
             if (differences.length > 0) {
-              const treeNode = nodeByModuleAndName.get(`${moduleName}::${name}`);
+              const treeNode = nodeByModuleAndName?.get(`${moduleName}::${name}`);
               conflicts.push({
                 kind: 'module',
                 oid: treeNode?.oid || 'unknown',

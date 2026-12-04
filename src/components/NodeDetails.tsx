@@ -1,4 +1,4 @@
-import { useState, useMemo, useRef } from 'react';
+import { memo, useState, useMemo, useRef, useCallback } from 'react';
 import { Copy, Check } from 'lucide-react';
 import toast from 'react-hot-toast';
 import type { MibNode, StoredMibData, TextualConvention } from '../types/mib';
@@ -35,6 +35,48 @@ function buildTcIndex(mibs: StoredMibData[]): TcIndex {
   return { mibs, byName };
 }
 
+// Lazy per-tree node-by-name index for resolving notification varbinds in O(1)
+// instead of walking the entire tree on every notification click.
+interface NodeNameIndex {
+  tree: MibNode[];
+  byName: Map<string, MibNode>;
+}
+
+function buildNodeNameIndex(tree: MibNode[]): NodeNameIndex {
+  const byName = new Map<string, MibNode>();
+  const stack: MibNode[] = [];
+  for (let i = 0; i < tree.length; i++) stack.push(tree[i]);
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (!byName.has(current.name)) {
+      byName.set(current.name, current);
+    }
+    const children = current.children;
+    for (let i = 0; i < children.length; i++) stack.push(children[i]);
+  }
+  return { tree, byName };
+}
+
+interface CopyButtonProps {
+  fieldName: string;
+  text: string;
+  copiedField: string | null;
+  onCopy: (text: string, fieldName: string) => void;
+}
+
+function CopyButton({ fieldName, text, copiedField, onCopy }: CopyButtonProps) {
+  const isCopied = copiedField === fieldName;
+  return (
+    <button
+      onClick={() => onCopy(text, fieldName)}
+      className="ml-2 p-1 hover:bg-gray-100 rounded-sm transition-colors text-gray-500 hover:text-gray-700"
+      title="Copy to clipboard"
+    >
+      {isCopied ? <Check size={14} className="text-green-600" /> : <Copy size={14} />}
+    </button>
+  );
+}
+
 interface NodeDetailsProps {
   node: MibNode | null;
   onSelectNode?: (node: MibNode) => void;
@@ -45,9 +87,10 @@ interface NodeDetailsProps {
   textualConventions?: TextualConvention[];
 }
 
-export default function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree, textualConventions }: NodeDetailsProps) {
+function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree, textualConventions }: NodeDetailsProps) {
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const tcIndexRef = useRef<TcIndex | null>(null);
+  const nodeNameIndexRef = useRef<NodeNameIndex | null>(null);
 
   // Index the TEXTUAL-CONVENTIONs that came with the tree
   const storedTcIndex = useMemo(() => {
@@ -59,6 +102,17 @@ export default function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree,
     }
     return byName;
   }, [textualConventions]);
+
+  // Index MIBs by fileName and mibName for O(1) source-file lookup
+  const mibLookup = useMemo(() => {
+    const byFileName = new Map<string, StoredMibData>();
+    const byMibName = new Map<string, StoredMibData>();
+    for (const mib of mibs) {
+      if (!byFileName.has(mib.fileName)) byFileName.set(mib.fileName, mib);
+      if (mib.mibName && !byMibName.has(mib.mibName)) byMibName.set(mib.mibName, mib);
+    }
+    return { byFileName, byMibName };
+  }, [mibs]);
 
   // Split the node's own SYNTAX into its base type and the values it allows.
   // An OBJECT-TYPE usually spells its enumeration out inline rather than
@@ -97,19 +151,19 @@ export default function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree,
     const found = new Map<string, MibNode>();
     if (!node?.variables || node.variables.length === 0) return found;
 
-    const wanted = new Set(node.variables);
-    const stack = [...tree];
-    while (stack.length > 0 && found.size < wanted.size) {
-      const current = stack.pop()!;
-      if (wanted.has(current.name) && !found.has(current.name)) {
-        found.set(current.name, current);
-      }
-      for (const child of current.children) stack.push(child);
+    if (!nodeNameIndexRef.current || nodeNameIndexRef.current.tree !== tree) {
+      nodeNameIndexRef.current = buildNodeNameIndex(tree);
+    }
+
+    const { byName } = nodeNameIndexRef.current;
+    for (const variable of node.variables) {
+      const target = byName.get(variable);
+      if (target) found.set(variable, target);
     }
     return found;
   }, [node?.variables, tree]);
 
-  const copyToClipboard = async (text: string, fieldName: string) => {
+  const copyToClipboard = useCallback(async (text: string, fieldName: string) => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedField(fieldName);
@@ -119,7 +173,7 @@ export default function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree,
       console.error('Failed to copy:', err);
       toast.error('✗ Failed to copy');
     }
-  };
+  }, []);
 
   if (!node) {
     return (
@@ -134,17 +188,10 @@ export default function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree,
   // declare the same module - which is exactly the case the conflict panel
   // reports - matching on the module name alone points at whichever of them
   // happens to be stored first, not the one this node was read from.
-  const findSourceMib = (): StoredMibData | null => {
-    if (node.fileName) {
-      const byFile = mibs.find(mib => mib.fileName === node.fileName);
-      if (byFile) return byFile;
-    }
-
-    if (!node.mibName) return null;
-    return mibs.find(mib => mib.mibName === node.mibName) || null;
-  };
-
-  const sourceMib = findSourceMib();
+  const sourceMib =
+    (node.fileName ? mibLookup.byFileName.get(node.fileName) : undefined) ??
+    (node.mibName ? mibLookup.byMibName.get(node.mibName) : undefined) ??
+    null;
   const mibNotation = node.mibName ? `${node.mibName}::${node.name}` : null;
 
   const copyAllDetails = () => {
@@ -169,19 +216,6 @@ export default function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree,
   const enumSource = ownSyntax?.enumValues ? null : matchingTC?.name;
   const enumSyntax = ownSyntax?.syntax ?? node.syntax;
 
-  const CopyButton = ({ fieldName, text }: { fieldName: string; text: string }) => {
-    const isCopied = copiedField === fieldName;
-    return (
-      <button
-        onClick={() => copyToClipboard(text, fieldName)}
-        className="ml-2 p-1 hover:bg-gray-100 rounded-sm transition-colors text-gray-500 hover:text-gray-700"
-        title="Copy to clipboard"
-      >
-        {isCopied ? <Check size={14} className="text-green-600" /> : <Copy size={14} />}
-      </button>
-    );
-  };
-
   return (
     <div className="p-4 overflow-y-auto h-full">
       {/* OID Breadcrumb */}
@@ -192,7 +226,7 @@ export default function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree,
       <div className="flex items-center justify-between mb-4">
         <h3 className="text-lg font-semibold text-gray-800 flex items-center">
           {node.name}
-          <CopyButton fieldName="name" text={node.name} />
+          <CopyButton fieldName="name" text={node.name} copiedField={copiedField} onCopy={copyToClipboard} />
         </h3>
         <button
           onClick={copyAllDetails}
@@ -209,12 +243,12 @@ export default function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree,
           <dd className="text-sm text-gray-800 font-mono space-y-1">
             <div className="flex items-center text-blue-600">
               {node.oid}
-              <CopyButton fieldName="oid" text={node.oid} />
+              <CopyButton fieldName="oid" text={node.oid} copiedField={copiedField} onCopy={copyToClipboard} />
             </div>
             {mibNotation && (
               <div className="flex items-center text-gray-600 text-xs">
                 {mibNotation}
-                <CopyButton fieldName="notation" text={mibNotation} />
+                <CopyButton fieldName="notation" text={mibNotation} copiedField={copiedField} onCopy={copyToClipboard} />
               </div>
             )}
           </dd>
@@ -335,3 +369,5 @@ function DetailRow({ label, value }: { label: string; value: string }) {
     </div>
   );
 }
+
+export default memo(NodeDetails);

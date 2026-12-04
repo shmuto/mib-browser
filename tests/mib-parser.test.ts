@@ -74,6 +74,37 @@ END`;
     expect(result.isValid).toBe(false);
     expect(result.error).toContain('module definition');
   });
+
+  test('returns the module name of a valid file', () => {
+    expect(validateMibContent(MINIMAL).mibName).toBe('MIN-MIB');
+  });
+
+  test('returns the module name when the header follows comments or wraps lines', () => {
+    const content = `-- FAKE-MIB DEFINITIONS ::= BEGIN (commented out)
+-- "a quote in a comment
+REAL-MIB
+  DEFINITIONS ::=
+  BEGIN
+foo OBJECT IDENTIFIER ::= { iso 1 } -- trailing "comment
+bar OBJECT IDENTIFIER ::= { foo 2 }
+END`;
+    const result = validateMibContent(content);
+    expect(result.isValid).toBe(true);
+    expect(result.mibName).toBe('REAL-MIB');
+  });
+
+  test('keeps "--" inside a string literal from starting a comment', () => {
+    const content = `STR-MIB DEFINITIONS ::= BEGIN
+foo OBJECT-TYPE
+    SYNTAX      INTEGER
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "has -- dashes"
+    ::= { iso 9 }
+END`;
+    const parsed = parseMibModule(content, 'STR-MIB.txt');
+    expect(parsed.objects.find(o => o.name === 'foo')?.description).toContain('has -- dashes');
+  });
 });
 
 describe('parseMibModule: module name', () => {
