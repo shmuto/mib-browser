@@ -10,7 +10,7 @@
 
 import { runRebuild } from '../lib/rebuild';
 import type { RebuildInput, RebuildResult } from '../lib/rebuild';
-import { packTree, getPackedTreeTransferables } from '../lib/tree-codec';
+import { packTree, getPackedTreeTransferables, estimateMergedTreeSize } from '../lib/tree-codec';
 import type { PackedMibTree } from '../lib/tree-codec';
 
 export interface RebuildRequest {
@@ -32,8 +32,11 @@ ctx.onmessage = async (event: MessageEvent<RebuildRequest>) => {
     await runRebuild(input, result => {
       const { tree, ...rest } = result;
       const packedTree = packTree(tree);
+      const treeByteSize = rest.ok
+        ? estimateMergedTreeSize(packedTree, rest.textualConventions)
+        : 0;
       ctx.postMessage(
-        { type: 'result', requestId, ...rest, packedTree } satisfies RebuildResponse,
+        { type: 'result', requestId, ...rest, packedTree, treeByteSize } satisfies RebuildResponse,
         getPackedTreeTransferables(packedTree)
       );
     });

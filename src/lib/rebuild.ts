@@ -57,6 +57,8 @@ export interface RebuildResult {
    * set the result is meaningless and the caller must resend with content.
    */
   missingContentIds?: string[];
+  /** Estimated byte size of the persisted mergedTree record in IndexedDB */
+  treeByteSize?: number;
 }
 
 // Parsed modules from earlier in this session, keyed by MIB id. Only the file
@@ -219,6 +221,7 @@ export async function runRebuild(
       files: Array.from(fileResults.values()),
       errorFiles: Array.from(errorFiles),
       cachedIds: getCachedIds(),
+      treeByteSize: 0,
     };
     onResult?.(failed);
     await clearMergedTree();
@@ -450,7 +453,10 @@ export async function runRebuild(
   // step and nothing on screen depends on it having finished
   onResult?.(result);
 
-  await saveMergedTree(tree, textualConventions);
+  const savedBytes = await saveMergedTree(tree, textualConventions);
+  if (typeof savedBytes === 'number') {
+    result.treeByteSize = savedBytes;
+  }
 
   return result;
 }
