@@ -97,7 +97,7 @@ describe('test fixtures', () => {
     const unasserted = fixtures.filter(name => {
       const parsed = parseMibModule(read(join(ROOT, 'test-data/mibs', name)), name);
       const names = [name, parsed.moduleName, ...parsed.objects.map(o => o.name)];
-      return !names.some(n => n && new RegExp(`['"\`]${n.replace(/[-.]/g, '\\$&')}['"\`]`).test(tests));
+      return !names.some(n => n && ["'", '"', '`'].some(q => tests.includes(q + n + q)));
     });
     expect(unasserted).toEqual([]);
   });
