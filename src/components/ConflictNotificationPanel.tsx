@@ -1,5 +1,5 @@
 import { memo, useState, useMemo } from 'react';
-import { TriangleExclamationPoint, X } from 'lucide-react';
+import { TriangleExclamationPoint, X, ChevronDown, ChevronUp, Search } from 'lucide-react';
 import type { StoredMibMetadata, MibConflict } from '../types/mib';
 import ConfirmModal from './ConfirmModal';
 
@@ -16,6 +16,8 @@ interface ConflictPair {
   sameModule: boolean;
 }
 
+type ConflictFilter = 'all' | 'module' | 'oid';
+
 interface ConflictNotificationPanelProps {
   mibs: StoredMibMetadata[];
   onDeleteFile: (id: string) => Promise<void>;
@@ -23,6 +25,11 @@ interface ConflictNotificationPanelProps {
 
 function ConflictNotificationPanel({ mibs, onDeleteFile }: ConflictNotificationPanelProps) {
   const [selectedConflict, setSelectedConflict] = useState<ConflictPair | null>(null);
+  // Collapsed by default: loading a whole vendor MIB collection can produce
+  // hundreds of pairs, and listing them all pushed the tree off the screen
+  const [isExpanded, setIsExpanded] = useState(false);
+  const [filter, setFilter] = useState<ConflictFilter>('all');
+  const [query, setQuery] = useState('');
   const [deleteConfirm, setDeleteConfirm] = useState<{
     isOpen: boolean;
     fileId: string;
@@ -76,37 +83,137 @@ function ConflictNotificationPanel({ mibs, onDeleteFile }: ConflictNotificationP
     return pairs;
   }, [mibs]);
 
+  const sameModuleCount = useMemo(
+    () => conflictPairs.filter(pair => pair.sameModule).length,
+    [conflictPairs]
+  );
+  const sharedOidCount = conflictPairs.length - sameModuleCount;
+
+  // Same-module pairs first (they are the ones the user can act on), then
+  // the pairs with the most conflicting OIDs, then by name
+  const visiblePairs = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return conflictPairs
+      .filter(pair => {
+        if (filter === 'module' && !pair.sameModule) return false;
+        if (filter === 'oid' && pair.sameModule) return false;
+        if (!q) return true;
+        return (
+          pair.file1.fileName.toLowerCase().includes(q) ||
+          pair.file2.fileName.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) =>
+        Number(b.sameModule) - Number(a.sameModule) ||
+        b.conflicts.length - a.conflicts.length ||
+        a.file1.fileName.localeCompare(b.file1.fileName)
+      );
+  }, [conflictPairs, filter, query]);
+
   if (conflictPairs.length === 0) return null;
+
+  const filterButton = (value: ConflictFilter, label: string, count: number) => (
+    <button
+      type="button"
+      onClick={() => setFilter(value)}
+      className={`px-2 py-0.5 rounded-full border transition-colors ${
+        filter === value
+          ? 'bg-yellow-600 border-yellow-600 text-white'
+          : 'bg-white border-yellow-300 text-yellow-800 hover:bg-yellow-100'
+      }`}
+    >
+      {label} <span className="opacity-75">{count}</span>
+    </button>
+  );
 
   return (
     <>
-      {/* Notification bar */}
-      <div className="bg-yellow-50 border-b border-yellow-200 px-6 py-3">
-        <div className="flex items-center gap-3">
-          <TriangleExclamationPoint size={20} className="text-yellow-600 shrink-0" />
-          <div className="flex-1">
-            <h3 className="text-sm font-semibold text-yellow-800">
-              {conflictPairs.length} Conflict{conflictPairs.length > 1 ? 's' : ''} Detected
-            </h3>
-            <p className="text-xs text-yellow-700 mt-0.5">
-              {conflictPairs.some(pair => pair.sameModule)
-                ? 'Click a pair to see what differs between the files'
-                : 'Click a pair to see which OIDs two modules both claim'}
-            </p>
+      {/* Notification bar: one summary line, the pair list only on demand */}
+      <div className="bg-yellow-50 border-b border-yellow-200">
+        <button
+          type="button"
+          onClick={() => setIsExpanded(!isExpanded)}
+          aria-expanded={isExpanded}
+          className="w-full flex items-center gap-3 px-4 py-2 text-left hover:bg-yellow-100/60 transition-colors"
+        >
+          <TriangleExclamationPoint size={16} className="text-yellow-600 shrink-0" />
+          <span className="text-sm font-semibold text-yellow-800">
+            {conflictPairs.length} Conflict{conflictPairs.length > 1 ? 's' : ''} Detected
+          </span>
+          <span className="text-xs text-yellow-700 truncate">
+            {sameModuleCount > 0 && (
+              <>
+                {sameModuleCount} same module (differing definitions)
+                {sharedOidCount > 0 && ' · '}
+              </>
+            )}
+            {sharedOidCount > 0 && <>{sharedOidCount} shared OID (different modules)</>}
+          </span>
+          <span className="ml-auto flex items-center gap-1 text-xs text-yellow-700 shrink-0">
+            {isExpanded ? 'Hide' : 'Show'}
+            {isExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+          </span>
+        </button>
+
+        {isExpanded && (
+          <div className="px-4 pb-3">
+            <div className="flex flex-wrap items-center gap-2 mb-2 text-xs">
+              <div className="relative">
+                <Search size={14} className="absolute left-2 top-1/2 -translate-y-1/2 text-yellow-600" />
+                <input
+                  type="text"
+                  value={query}
+                  onChange={e => setQuery(e.target.value)}
+                  placeholder="Filter by file name..."
+                  className="pl-7 pr-2 py-1 w-64 bg-white border border-yellow-300 rounded-sm text-xs text-gray-800 focus:outline-hidden focus:ring-1 focus:ring-yellow-500"
+                />
+              </div>
+              {filterButton('all', 'All', conflictPairs.length)}
+              {sameModuleCount > 0 && filterButton('module', 'Same module', sameModuleCount)}
+              {sharedOidCount > 0 && filterButton('oid', 'Shared OID', sharedOidCount)}
+              <span className="text-yellow-700 ml-auto">
+                {sameModuleCount > 0
+                  ? 'Click a pair to see what differs between the files'
+                  : 'Click a pair to see which OIDs two modules both claim'}
+              </span>
+            </div>
+
+            <div className="max-h-48 overflow-y-auto bg-white border border-yellow-200 rounded-sm">
+              {visiblePairs.length === 0 ? (
+                <p className="px-3 py-2 text-xs text-gray-500">No conflicts match the filter.</p>
+              ) : (
+                <ul className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3">
+                  {visiblePairs.map(pair => (
+                    <li key={`${pair.file1.id}|${pair.file2.id}`}>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedConflict(pair)}
+                        title={`${pair.file1.fileName} ⇄ ${pair.file2.fileName}`}
+                        className="w-full flex items-center gap-2 px-3 py-1 text-xs text-left hover:bg-yellow-50 border-b border-yellow-100"
+                      >
+                        <span
+                          className={`shrink-0 w-20 text-center px-1.5 py-px rounded-sm text-[10px] font-medium ${
+                            pair.sameModule
+                              ? 'bg-red-100 text-red-700'
+                              : 'bg-gray-100 text-gray-600'
+                          }`}
+                        >
+                          {pair.sameModule ? 'Same module' : 'Shared OID'}
+                        </span>
+                        <span className="truncate text-gray-800 font-mono">
+                          {pair.file1.fileName} <span className="text-gray-400">⇄</span> {pair.file2.fileName}
+                        </span>
+                        <span className="ml-auto shrink-0 text-gray-500 tabular-nums">
+                          {pair.conflicts.length} OID{pair.conflicts.length > 1 ? 's' : ''}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           </div>
-          <div className="flex gap-2 flex-wrap">
-            {conflictPairs.map((pair, index) => (
-              <button
-                key={index}
-                onClick={() => setSelectedConflict(pair)}
-                className="px-3 py-1.5 bg-yellow-100 hover:bg-yellow-200 rounded-sm text-xs font-medium text-yellow-800 transition-colors border border-yellow-300"
-              >
-                {pair.file1.fileName} ⇄ {pair.file2.fileName}
-                <span className="ml-1.5 text-yellow-600">({pair.conflicts.length})</span>
-              </button>
-            ))}
-          </div>
-        </div>
+        )}
       </div>
 
       {/* Conflict details dialog */}
