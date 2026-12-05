@@ -1,38 +1,32 @@
-import { memo, useState, useMemo, useRef, useCallback } from 'react';
+import { memo, useState, useMemo, useRef, useCallback, useEffect } from 'react';
 import { Copy, Check } from 'lucide-react';
 import toast from 'react-hot-toast';
-import type { MibNode, StoredMibData, TextualConvention } from '../types/mib';
+import type { MibNode, StoredMibMeta, TextualConvention } from '../types/mib';
 import OidBreadcrumb from './OidBreadcrumb';
-import { parseMibModule, parseSyntaxValues } from '../lib/mib-parser';
+import { parseSyntaxValues } from '../lib/mib-parser';
+import { getNodeDescription, hasLazyDescription } from '../lib/description-store';
 
-// TEXTUAL-CONVENTION index: type name -> definition.
-// Parsing every stored MIB is expensive, so the index is built once per MIB
-// list (and only the first time a node with a SYNTAX is actually selected).
-interface TcIndex {
-  mibs: StoredMibData[];
-  byName: Map<string, TextualConvention>;
-}
+// The node's description. Trees on the main thread keep descriptions in
+// IndexedDB, so this reads it when the node is selected.
+function useNodeDescription(node: MibNode | null): string {
+  const [loaded, setLoaded] = useState<{ node: MibNode; text: string } | null>(null);
 
-function buildTcIndex(mibs: StoredMibData[]): TcIndex {
-  const byName = new Map<string, TextualConvention>();
+  useEffect(() => {
+    if (!node || !hasLazyDescription(node)) return;
+    let cancelled = false;
+    getNodeDescription(node)
+      .then(text => {
+        if (!cancelled) setLoaded({ node, text });
+      })
+      .catch(error => console.error('Failed to read description:', error));
+    return () => {
+      cancelled = true;
+    };
+  }, [node]);
 
-  for (const mib of mibs) {
-    if (!mib.content) continue;
-    try {
-      const parsed = parseMibModule(mib.content, mib.fileName);
-      if (!parsed.textualConventions) continue;
-      for (const tc of parsed.textualConventions) {
-        // First definition wins, matching the previous first-match-by-file order
-        if (!byName.has(tc.name)) {
-          byName.set(tc.name, tc);
-        }
-      }
-    } catch {
-      // Ignore parse errors
-    }
-  }
-
-  return { mibs, byName };
+  if (!node) return '';
+  if (!hasLazyDescription(node)) return node.description;
+  return loaded?.node === node ? loaded.text : '';
 }
 
 // Lazy per-tree node-by-name index for resolving notification varbinds in O(1)
@@ -80,8 +74,8 @@ function CopyButton({ fieldName, text, copiedField, onCopy }: CopyButtonProps) {
 interface NodeDetailsProps {
   node: MibNode | null;
   onSelectNode?: (node: MibNode) => void;
-  mibs: StoredMibData[];
-  onViewMib?: (mib: StoredMibData) => void;
+  mibs: StoredMibMeta[];
+  onViewMib?: (mib: StoredMibMeta) => void;
   tree: MibNode[];
   /** Collected during the tree rebuild. Undefined for trees stored before they were persisted. */
   textualConventions?: TextualConvention[];
@@ -89,7 +83,7 @@ interface NodeDetailsProps {
 
 function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree, textualConventions }: NodeDetailsProps) {
   const [copiedField, setCopiedField] = useState<string | null>(null);
-  const tcIndexRef = useRef<TcIndex | null>(null);
+  const description = useNodeDescription(node);
   const nodeNameIndexRef = useRef<NodeNameIndex | null>(null);
 
   // Index the TEXTUAL-CONVENTIONs that came with the tree
@@ -105,8 +99,8 @@ function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree, textualConvent
 
   // Index MIBs by fileName and mibName for O(1) source-file lookup
   const mibLookup = useMemo(() => {
-    const byFileName = new Map<string, StoredMibData>();
-    const byMibName = new Map<string, StoredMibData>();
+    const byFileName = new Map<string, StoredMibMeta>();
+    const byMibName = new Map<string, StoredMibMeta>();
     for (const mib of mibs) {
       if (!byFileName.has(mib.fileName)) byFileName.set(mib.fileName, mib);
       if (mib.mibName && !byMibName.has(mib.mibName)) byMibName.set(mib.mibName, mib);
@@ -131,18 +125,10 @@ function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree, textualConvent
     // out of "DisplayString (SIZE (0..255))"
     const syntaxTypeName = ownSyntax?.syntax ?? node.syntax;
 
-    if (storedTcIndex) {
-      return storedTcIndex.get(syntaxTypeName) || null;
-    }
-
-    // Fallback for a tree stored before TEXTUAL-CONVENTIONs were persisted:
-    // parse the stored MIBs once, and only when a lookup is actually needed.
-    if (!tcIndexRef.current || tcIndexRef.current.mibs !== mibs) {
-      tcIndexRef.current = buildTcIndex(mibs);
-    }
-
-    return tcIndexRef.current.byName.get(syntaxTypeName) || null;
-  }, [node?.syntax, ownSyntax, mibs, storedTcIndex]);
+    // A tree stored without them is rebuilt on load (see useMibStorage), so
+    // this is only empty until that rebuild lands
+    return storedTcIndex?.get(syntaxTypeName) || null;
+  }, [node?.syntax, ownSyntax, storedTcIndex]);
 
   // Resolve a notification's varbinds to nodes, so each one can be clicked
   // through to. A module can carry objects it imports, so some of them may not
@@ -204,7 +190,7 @@ function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree, textualConvent
       node.access ? `Access: ${node.access}` : '',
       node.status ? `Status: ${node.status}` : '',
       node.variables?.length ? `Variables: ${node.variables.join(', ')}` : '',
-      node.description ? `Description: ${node.description}` : '',
+      description ? `Description: ${description}` : '',
     ].filter(Boolean).join('\n');
 
     copyToClipboard(details, 'all');
@@ -329,11 +315,11 @@ function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree, textualConvent
           </div>
         )}
 
-        {node.description && (
+        {description && (
           <div>
             <dt className="text-sm font-medium text-gray-600 mb-1">Description</dt>
             <dd className="text-sm text-gray-800 bg-gray-50 p-3 rounded-sm border border-gray-200 whitespace-pre-wrap">
-              {node.description}
+              {description}
             </dd>
           </div>
         )}

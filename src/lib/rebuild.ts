@@ -72,6 +72,11 @@ export function primeParseCache(id: string, content: string, module: ParsedModul
   parseCache.set(id, { content, module });
 }
 
+/** Drop every cached parse */
+export function clearParseCache(): void {
+  parseCache.clear();
+}
+
 function getCachedIds(): string[] {
   return Array.from(parseCache.keys());
 }

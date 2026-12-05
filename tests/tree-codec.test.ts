@@ -1,7 +1,13 @@
 import { describe, test, expect } from 'bun:test';
 import { readFileSync, readdirSync } from 'fs';
 import { join } from 'path';
-import { packTree, unpackTree, getPackedTreeTransferables } from '../src/lib/tree-codec';
+import {
+  packTree,
+  unpackTree,
+  getPackedTreeTransferables,
+  splitDescriptions,
+  DESCRIPTION_CHUNK_SIZE,
+} from '../src/lib/tree-codec';
 import { parseMibModule } from '../src/lib/mib-parser';
 import { MibTreeBuilder } from '../src/lib/mib-tree-builder';
 import type { MibNode } from '../src/types/mib';
@@ -61,7 +67,7 @@ describe('packTree / unpackTree', () => {
     const restored = unpackTree(packed);
     expect(restored[0].children[0].children[0].variables).toEqual(['leaf']);
     expect(restored[0].children[0].children[1].variables).toEqual([]);
-    expect('variables' in restored[0].children[1]).toBe(false);
+    expect(restored[0].children[1].variables).toBeUndefined();
     expect(restored[0].children[1].mibName).toBe('TEST-MIB');
     expect(restored[1].mibName).toBeUndefined();
   });
@@ -90,5 +96,52 @@ describe('packTree / unpackTree', () => {
     const tree = new MibTreeBuilder().buildTree(modules);
     expect(tree.length).toBeGreaterThan(0);
     expect(unpackTree(packTree(tree))).toEqual(tree);
+  });
+});
+
+describe('lazy descriptions', () => {
+  const tree = [
+    node('1', 'iso', null, {
+      description: 'root text',
+      children: [
+        node('1.1', 'a', '1', { description: 'first child' }),
+        node('1.2', 'b', '1', { description: '' }),
+      ],
+    }),
+  ];
+
+  test('unpacks without descriptions, pointing each node at its index', () => {
+    const packed = packTree(tree);
+    const lazy = unpackTree(packed, { lazyDescriptions: true });
+    const flat = [lazy[0], ...lazy[0].children];
+    expect(flat.map(n => n.description)).toEqual(['', '', '']);
+    expect(flat.map(n => packed.descriptions![n.descriptionIndex!])).toEqual([
+      'root text',
+      'first child',
+      '',
+    ]);
+  });
+
+  test('splits descriptions into chunks and leaves a version 2 tree', () => {
+    const many = Array.from({ length: DESCRIPTION_CHUNK_SIZE + 5 }, (_, i) =>
+      node(`1.${i}`, `n${i}`, null, { description: `d${i}` })
+    );
+    const { packed, chunks } = splitDescriptions(packTree(many));
+    expect(packed.version).toBe(2);
+    expect(packed.descriptions).toBeUndefined();
+    expect(chunks.map(c => c.length)).toEqual([DESCRIPTION_CHUNK_SIZE, 5]);
+    expect(chunks[1][4]).toBe(`d${DESCRIPTION_CHUNK_SIZE + 4}`);
+
+    // A version 2 tree can only be unpacked lazily
+    const restored = unpackTree(packed);
+    expect(restored[3].descriptionIndex).toBe(3);
+    expect(restored[3].description).toBe('');
+  });
+
+  test('leaves share one frozen empty children array', () => {
+    const restored = unpackTree(packTree(tree), { lazyDescriptions: true });
+    const [a, b] = restored[0].children;
+    expect(a.children).toBe(b.children);
+    expect(Object.isFrozen(a.children)).toBe(true);
   });
 });

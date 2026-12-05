@@ -3,9 +3,10 @@
  */
 
 import { useState, useEffect, useCallback } from 'react';
-import type { StoredMibData, StorageInfo, UploadResult, MibNode, MibConflict, TextualConvention } from '../types/mib';
+import type { StoredMibData, StoredMibMeta, StorageInfo, UploadResult, MibNode, MibConflict, TextualConvention } from '../types/mib';
 import {
-  getAllMibs,
+  getAllMibMetas,
+  getMibsByIds,
   getMibByFileName,
   getMibsByFileNames,
   countMibs,
@@ -22,6 +23,7 @@ import {
 import { generateId } from '../lib/storage';
 import { validateMibContent } from '../lib/mib-parser';
 import { requestRebuild, invalidateCachedMibs } from '../lib/rebuild-client';
+import { beginDescriptionTree } from '../lib/description-store';
 import type { RebuildFileResult, RebuildResult } from '../lib/rebuild';
 
 interface UseMibStorageOptions {
@@ -68,7 +70,7 @@ function conflictsEqual(a: MibConflict[] | undefined, b: MibConflict[] | undefin
   return true;
 }
 
-function hasFileBookkeepingChanged(mib: StoredMibData, file: RebuildFileResult): boolean {
+function hasFileBookkeepingChanged(mib: StoredMibMeta, file: RebuildFileResult): boolean {
   return (
     mib.nodeCount !== file.nodeCount ||
     mib.error !== file.error ||
@@ -81,7 +83,9 @@ const FILE_READ_CONCURRENCY = 16;
 
 export function useMibStorage(options: UseMibStorageOptions = {}) {
   const { onNotification } = options;
-  const [mibs, setMibs] = useState<StoredMibData[]>([]);
+  // Records without their content: the content is read from IndexedDB when a
+  // file is viewed or downloaded, rather than held for every file all the time
+  const [mibs, setMibs] = useState<StoredMibMeta[]>([]);
   const [mergedTree, setMergedTree] = useState<MibNode[]>([]);
   // undefined = not stored with this tree (built before they were persisted)
   const [textualConventions, setTextualConventions] = useState<TextualConvention[] | undefined>(undefined);
@@ -117,7 +121,7 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
   // Called before the merged tree is persisted so the UI does not wait on the
   // slowest step of a rebuild.
   const publishState = useCallback((
-    nextMibs: StoredMibData[],
+    nextMibs: StoredMibMeta[],
     nextTree: MibNode[],
     nextTcs: TextualConvention[] | undefined,
     nextTreeByteSize?: number
@@ -139,12 +143,13 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
       // Attempt migration from LocalStorage
       await migrateFromLocalStorage();
 
-      // Load MIBs from IndexedDB
-      const loadedMibs = await getAllMibs();
+      // Load MIBs from IndexedDB, without their content
+      const loadedMibs = await getAllMibMetas();
       setMibs(loadedMibs);
 
-      // Load merged tree
+      // Load merged tree (its descriptions stay in IndexedDB)
       const { tree, textualConventions: storedTcs, byteSize: treeByteSize } = await loadMergedTree();
+      beginDescriptionTree(null);
       setMergedTree(tree);
       setTextualConventions(storedTcs);
 
@@ -163,7 +168,9 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
   // the main thread only reads the records, applies the per-file bookkeeping the
   // worker sends back, and renders.
   const rebuildAllTrees = useCallback(async (): Promise<void> => {
-    const allMibs = await getAllMibs();
+    // Metadata only: the rebuild reads the content of just the files the
+    // worker has not cached
+    const allMibs = await getAllMibMetas();
     const mibsById = new Map(allMibs.map(mib => [mib.id, mib]));
     const changedIds = new Set<string>();
     let storageUpdated = false;
@@ -199,11 +206,17 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
     // Persist only records whose bookkeeping actually changed (the worker has
     // already written the tree). Avoids rewriting megabytes of unchanged MIB
     // content on the main thread after adding or removing a single file.
+    // The full records are read back for this, since a put replaces the
+    // whole record and the ones held here have no content.
     if (changedIds.size > 0) {
-      const changed: StoredMibData[] = [];
-      for (const id of changedIds) {
-        const mib = mibsById.get(id);
-        if (mib) changed.push(mib);
+      const changed: StoredMibData[] = await getMibsByIds(Array.from(changedIds));
+      for (const record of changed) {
+        const mib = mibsById.get(record.id);
+        if (!mib) continue;
+        record.nodeCount = mib.nodeCount;
+        record.conflicts = mib.conflicts;
+        record.error = mib.error;
+        record.missingDependencies = mib.missingDependencies;
       }
       await saveMibs(changed);
     }
@@ -552,6 +565,19 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
       throw error;
     }
   }, [rebuildAllTrees, loadData]);
+
+  // A tree stored before TEXTUAL-CONVENTIONs were persisted alongside it has
+  // none to resolve SYNTAX against. Rebuild it once, in the worker, rather than
+  // parsing every stored MIB on the main thread to look them up.
+  const [tcBackfillDone, setTcBackfillDone] = useState(false);
+  useEffect(() => {
+    if (loading || tcBackfillDone) return;
+    if (textualConventions !== undefined || mergedTree.length === 0 || mibs.length === 0) return;
+    setTcBackfillDone(true);
+    rebuildAllTrees().catch(error => {
+      console.error('Failed to rebuild a tree stored without TEXTUAL-CONVENTIONs:', error);
+    });
+  }, [loading, tcBackfillDone, textualConventions, mergedTree, mibs, rebuildAllTrees]);
 
   return {
     mibs,

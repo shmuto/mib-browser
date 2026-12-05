@@ -7,7 +7,12 @@ export interface MibNode {
   syntax: string;           // e.g., "DisplayString", "INTEGER"
   access: string;           // e.g., "read-only", "read-write"
   status: string;           // e.g., "current", "deprecated"
-  description: string;      // Description text
+  description: string;      // Description text ('' on the main thread when held in IndexedDB; see descriptionIndex)
+  /**
+   * Set on trees unpacked on the main thread: the description is not held in
+   * memory but in IndexedDB, under this index (see lib/description-store).
+   */
+  descriptionIndex?: number;
   children: MibNode[];      // Child nodes
   isExpanded?: boolean;     // For tree display: expansion state
   mibName?: string;         // MIB module name (e.g., "IF-MIB")
@@ -16,10 +21,18 @@ export interface MibNode {
 }
 
 // MIB data for storage
-export interface StoredMibData {
+export interface StoredMibData extends StoredMibMeta {
+  content: string;          // Original MIB file content
+}
+
+/**
+ * A stored MIB without its file content. This is what the UI keeps in memory:
+ * the content is the bulk of every record and is only needed to view or
+ * download a file, so it is read from IndexedDB on demand.
+ */
+export interface StoredMibMeta {
   id: string;               // Unique ID (UUID)
   fileName: string;         // File name
-  content: string;          // Original MIB file content
   nodeCount: number;        // Number of nodes contributed by this MIB
   uploadedAt: number;       // Upload timestamp
   lastAccessedAt: number;   // Last access timestamp

@@ -1,5 +1,5 @@
-import type { StoredMibData, MibNode, TextualConvention } from '../types/mib';
-import { MERGED_TREE_RECORD_KEY, packTree, unpackTree } from './tree-codec';
+import type { StoredMibData, StoredMibMeta, MibNode, TextualConvention } from '../types/mib';
+import { MERGED_TREE_RECORD_KEY, packTree, unpackTree, splitDescriptions } from './tree-codec';
 import type { PackedMibTree } from './tree-codec';
 import { estimateValueByteSize } from './storage';
 
@@ -79,6 +79,58 @@ export async function getAllMibs(): Promise<StoredMibData[]> {
 
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
+  });
+}
+
+/** Strip a record down to what the UI keeps in memory */
+export function toMibMeta(mib: StoredMibData): StoredMibMeta {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  const { content: _content, ...meta } = mib;
+  return meta;
+}
+
+// Get every MIB without its content.
+// Walks a cursor rather than calling getAll(), so only one file's content is
+// alive at a time instead of every file's at once.
+export async function getAllMibMetas(): Promise<StoredMibMeta[]> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const metas: StoredMibMeta[] = [];
+    const transaction = db.transaction(STORE_NAME, 'readonly');
+    const request = transaction.objectStore(STORE_NAME).openCursor();
+
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) {
+        resolve(metas);
+        return;
+      }
+      metas.push(toMibMeta(cursor.value as StoredMibData));
+      cursor.continue();
+    };
+    request.onerror = () => reject(request.error);
+  });
+}
+
+// Read full records (content included) for the given ids, in one transaction
+export async function getMibsByIds(ids: string[]): Promise<StoredMibData[]> {
+  if (ids.length === 0) return [];
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const found: Array<StoredMibData | undefined> = new Array(ids.length);
+    const transaction = db.transaction(STORE_NAME, 'readonly');
+    const store = transaction.objectStore(STORE_NAME);
+
+    transaction.oncomplete = () => resolve(found.filter((m): m is StoredMibData => !!m));
+    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error);
+
+    ids.forEach((id, i) => {
+      const request = store.get(id);
+      request.onsuccess = () => {
+        found[i] = request.result;
+      };
+    });
   });
 }
 
@@ -212,7 +264,8 @@ export async function clearAllMibs(): Promise<void> {
   });
 }
 
-// Read the raw mergedTree record and estimate its byte size without unpacking it
+// The merged tree record's byte size, as recorded when it was written.
+// Records written before the size was stored are measured instead.
 async function getMergedTreeByteSize(): Promise<number> {
   if (typeof indexedDB === 'undefined') return 0;
 
@@ -224,7 +277,7 @@ async function getMergedTreeByteSize(): Promise<number> {
 
     request.onsuccess = () => {
       const result = request.result as StoredMergedTreeRecord | undefined;
-      resolve(result ? estimateValueByteSize(result) : 0);
+      resolve(result ? result.byteSize ?? estimateValueByteSize(result) : 0);
     };
     request.onerror = () => reject(request.error);
   });
@@ -240,11 +293,16 @@ async function getMergedTreeByteSize(): Promise<number> {
 // Pass already-loaded MIBs and the merged tree's byte size to avoid
 // re-reading IndexedDB records.
 export async function getStorageInfo(
-  knownMibs?: StoredMibData[],
+  knownMibs?: StoredMibMeta[],
   knownTreeByteSize?: number
 ): Promise<{ used: number; available: number; percentage: number }> {
-  const mibs = knownMibs ?? (await getAllMibs());
-  const mibsBytes = estimateValueByteSize(mibs);
+  const mibs = knownMibs ?? (await getAllMibMetas());
+  let mibsBytes = estimateValueByteSize(mibs);
+  for (const mib of mibs) {
+    // A record held without its content still stores it: count the content
+    // by its UTF-8 size, which is what `size` records
+    if (!('content' in mib)) mibsBytes += 'content'.length + mib.size;
+  }
   const treeBytes = knownTreeByteSize ?? (await getMergedTreeByteSize());
   const used = mibsBytes + treeBytes;
 
@@ -288,22 +346,46 @@ export async function migrateFromLocalStorage(): Promise<number> {
   }
 }
 
-// Save merged tree (single instance)
-// The TEXTUAL-CONVENTIONs are stored alongside the tree because the rebuild has
-// already parsed every module and therefore has them in hand. Without this the
-// node details panel would have to re-parse every stored MIB to resolve a
-// node's SYNTAX.
-export async function saveMergedTree(
-  tree: MibNode[],
-  textualConventions: TextualConvention[] = []
+// Description chunks live in the merged tree store next to the tree record,
+// under array keys: [DESCRIPTION_KEY_PREFIX, chunkIndex]. Array keys sort after
+// every string key, so the whole set is one key range.
+const DESCRIPTION_KEY_PREFIX = 'merged-tree-descriptions';
+const DESCRIPTION_KEY_RANGE = (): IDBKeyRange =>
+  IDBKeyRange.bound([DESCRIPTION_KEY_PREFIX, 0], [DESCRIPTION_KEY_PREFIX, Infinity]);
+
+interface StoredDescriptionChunk {
+  id: [string, number];
+  descriptions: string[];
+}
+
+interface StoredMergedTreeRecord {
+  id: string;
+  packedTree?: PackedMibTree;
+  tree?: MibNode[];
+  textualConventions?: TextualConvention[];
+  /** Byte size of this record and its description chunks together */
+  byteSize?: number;
+}
+
+// Write a packed tree: the tree record, and its descriptions as separate
+// chunks, replacing whatever tree was stored before. One transaction, so a
+// reader never sees a tree with another tree's descriptions.
+async function writePackedTree(
+  packedTree: PackedMibTree,
+  textualConventions: TextualConvention[],
+  knownByteSize?: number
 ): Promise<number> {
-  const packedTree = packTree(tree);
+  const { packed, chunks } = splitDescriptions(packedTree);
   const record: StoredMergedTreeRecord = {
     id: MERGED_TREE_RECORD_KEY,
-    packedTree,
+    packedTree: packed,
     textualConventions,
   };
-  const byteSize = estimateValueByteSize(record);
+  const byteSize =
+    knownByteSize ??
+    estimateValueByteSize(record) + chunks.reduce((sum, chunk) => sum + estimateValueByteSize(chunk), 0);
+  record.byteSize = byteSize;
+
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(TREE_STORE_NAME, 'readwrite');
@@ -315,43 +397,103 @@ export async function saveMergedTree(
     transaction.onerror = () => reject(transaction.error);
     transaction.onabort = () => reject(transaction.error);
 
+    store.delete(DESCRIPTION_KEY_RANGE());
     store.put(record);
+    chunks.forEach((descriptions, i) => {
+      const chunk: StoredDescriptionChunk = { id: [DESCRIPTION_KEY_PREFIX, i], descriptions };
+      store.put(chunk);
+    });
   });
 }
 
-interface StoredMergedTreeRecord {
-  id: string;
-  packedTree?: PackedMibTree;
-  tree?: MibNode[];
-  textualConventions?: TextualConvention[];
+// Save merged tree (single instance)
+// The TEXTUAL-CONVENTIONs are stored alongside the tree because the rebuild has
+// already parsed every module and therefore has them in hand. Without this the
+// node details panel would have to re-parse every stored MIB to resolve a
+// node's SYNTAX.
+export async function saveMergedTree(
+  tree: MibNode[],
+  textualConventions: TextualConvention[] = []
+): Promise<number> {
+  return writePackedTree(packTree(tree), textualConventions);
 }
 
 // Load merged tree.
 // `textualConventions` is undefined for trees stored before they were persisted,
 // which the caller treats as "not available" rather than "none".
-// Supports both the compact packed format and legacy nested records.
+//
+// Descriptions are not loaded: the nodes come back with `descriptionIndex`
+// set, to be read through lib/description-store. A tree stored before
+// descriptions were kept apart is converted to that layout here, once.
+// Legacy nested records are returned as they are, descriptions included.
 export async function loadMergedTree(): Promise<{
   tree: MibNode[];
   textualConventions?: TextualConvention[];
   byteSize: number;
 }> {
   const db = await openDB();
+  const result = await new Promise<StoredMergedTreeRecord | undefined>((resolve, reject) => {
+    const transaction = db.transaction(TREE_STORE_NAME, 'readonly');
+    const request = transaction.objectStore(TREE_STORE_NAME).get(MERGED_TREE_RECORD_KEY);
+    request.onsuccess = () => resolve(request.result as StoredMergedTreeRecord | undefined);
+    request.onerror = () => reject(request.error);
+  });
+
+  if (!result) return { tree: [], byteSize: 0 };
+
+  const byteSize = result.byteSize ?? estimateValueByteSize(result);
+
+  if (!result.packedTree) {
+    return { tree: result.tree || [], textualConventions: result.textualConventions, byteSize };
+  }
+
+  if (result.packedTree.version === 1 && result.packedTree.descriptions) {
+    // Move the descriptions out of the tree record. Awaited, so that a
+    // description read right after this sees the chunks.
+    await writePackedTree(result.packedTree, result.textualConventions ?? [], byteSize);
+  }
+
+  return {
+    tree: unpackTree(result.packedTree, { lazyDescriptions: true }),
+    textualConventions: result.textualConventions,
+    byteSize,
+  };
+}
+
+// Read one chunk of the stored tree's descriptions
+export async function loadDescriptionChunk(chunkIndex: number): Promise<string[] | undefined> {
+  const db = await openDB();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(TREE_STORE_NAME, 'readonly');
-    const store = transaction.objectStore(TREE_STORE_NAME);
-    const request = store.get(MERGED_TREE_RECORD_KEY);
-
+    const request = transaction
+      .objectStore(TREE_STORE_NAME)
+      .get([DESCRIPTION_KEY_PREFIX, chunkIndex]);
     request.onsuccess = () => {
-      const result = request.result as StoredMergedTreeRecord | undefined;
-      const byteSize = result ? estimateValueByteSize(result) : 0;
-      const tree = result?.packedTree
-        ? unpackTree(result.packedTree)
-        : result?.tree || [];
-      resolve({
-        tree,
-        textualConventions: result?.textualConventions,
-        byteSize,
-      });
+      const chunk = request.result as StoredDescriptionChunk | undefined;
+      resolve(chunk?.descriptions);
+    };
+    request.onerror = () => reject(request.error);
+  });
+}
+
+// Visit every chunk of the stored tree's descriptions in order, one at a time,
+// so that no more than one chunk is alive at once
+export async function forEachDescriptionChunk(
+  visit: (chunkIndex: number, descriptions: string[]) => void
+): Promise<void> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(TREE_STORE_NAME, 'readonly');
+    const request = transaction.objectStore(TREE_STORE_NAME).openCursor(DESCRIPTION_KEY_RANGE());
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) {
+        resolve();
+        return;
+      }
+      const chunk = cursor.value as StoredDescriptionChunk;
+      visit(chunk.id[1], chunk.descriptions);
+      cursor.continue();
     };
     request.onerror = () => reject(request.error);
   });
@@ -369,5 +511,6 @@ export async function clearMergedTree(): Promise<void> {
     transaction.onabort = () => reject(transaction.error);
 
     store.delete(MERGED_TREE_RECORD_KEY);
+    store.delete(DESCRIPTION_KEY_RANGE());
   });
 }

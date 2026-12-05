@@ -625,7 +625,7 @@ function extractTextualConventions(
 /**
  * Escape regex metacharacters in a user-supplied search string
  */
-function escapeRegExp(text: string): string {
+export function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
@@ -670,9 +670,15 @@ function filterTreeBy(tree: MibNode[], matches: (node: MibNode) => boolean): Mib
  * Filter tree to show only matching nodes and their ancestors
  * @param tree MIB tree
  * @param query Search query
+ * @param descriptionMatches Description indexes matching the query, for nodes
+ *   whose description is not held in memory (see lib/description-store)
  * @returns Filtered tree
  */
-export function filterTreeByQuery(tree: MibNode[], query: string): MibNode[] {
+export function filterTreeByQuery(
+  tree: MibNode[],
+  query: string,
+  descriptionMatches?: ReadonlySet<number>
+): MibNode[] {
   if (!query) return tree;
 
   const lowerQuery = query.toLowerCase();
@@ -685,7 +691,10 @@ export function filterTreeByQuery(tree: MibNode[], query: string): MibNode[] {
     return (
       node.name.toLowerCase().includes(lowerQuery) ||
       node.oid.includes(query) ||
-      (node.description !== '' && descriptionPattern.test(node.description))
+      (node.descriptionIndex !== undefined
+        // Held in IndexedDB: matched beforehand by findDescriptionMatches
+        ? descriptionMatches?.has(node.descriptionIndex) === true
+        : node.description !== '' && descriptionPattern.test(node.description))
     );
   }
 

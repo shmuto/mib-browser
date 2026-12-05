@@ -1,11 +1,11 @@
 import { memo, useState, useMemo } from 'react';
 import { TriangleExclamationPoint, X } from 'lucide-react';
-import type { StoredMibData, MibConflict } from '../types/mib';
+import type { StoredMibMeta, MibConflict } from '../types/mib';
 import ConfirmModal from './ConfirmModal';
 
 interface ConflictPair {
-  file1: StoredMibData;
-  file2: StoredMibData;
+  file1: StoredMibMeta;
+  file2: StoredMibMeta;
   conflicts: MibConflict[];
   /**
    * True when the two files declare the same module and their definitions
@@ -17,7 +17,7 @@ interface ConflictPair {
 }
 
 interface ConflictNotificationPanelProps {
-  mibs: StoredMibData[];
+  mibs: StoredMibMeta[];
   onDeleteFile: (id: string) => Promise<void>;
 }
 

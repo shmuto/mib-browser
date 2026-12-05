@@ -1,7 +1,9 @@
 import { useState, useCallback, useMemo, useEffect, useDeferredValue } from 'react';
-import type { MibNode, StoredMibData } from './types/mib';
+import type { MibNode, StoredMibData, StoredMibMeta } from './types/mib';
 import { useMibStorage } from './hooks/useMibStorage';
-import { filterTreeByQuery, filterTreeToNotifications, isNotificationNode, countTreeNodes, findNodeByOid } from './lib/mib-parser';
+import { filterTreeByQuery, filterTreeToNotifications, isNotificationNode, countTreeNodes, findNodeByOid, escapeRegExp } from './lib/mib-parser';
+import { findDescriptionMatches } from './lib/description-store';
+import { getMibsByIds } from './lib/indexeddb';
 import { getOidPath } from './lib/oid-utils';
 import { sanitizeFileName, readSetting, writeSetting } from './lib/storage';
 import toast, { Toaster } from 'react-hot-toast';
@@ -83,10 +85,41 @@ export default function App() {
     return notificationsOnly ? filterTreeToNotifications(mergedTree) : mergedTree;
   }, [mergedTree, notificationsOnly]);
 
+  // Descriptions are not held in memory, so matching them is a read from
+  // IndexedDB. The name and OID matches show at once; description matches
+  // join them when the read finishes.
+  const [descriptionSearch, setDescriptionSearch] = useState<{
+    tree: MibNode[];
+    query: string;
+    matches: Set<number>;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!deferredSearchQuery || mergedTree.length === 0) return;
+    let cancelled = false;
+    const query = deferredSearchQuery;
+    const tree = mergedTree;
+    findDescriptionMatches(new RegExp(escapeRegExp(query), 'i'))
+      .then(matches => {
+        if (!cancelled) setDescriptionSearch({ tree, query, matches });
+      })
+      .catch(error => console.error('Description search failed:', error));
+    return () => {
+      cancelled = true;
+    };
+  }, [mergedTree, deferredSearchQuery]);
+
+  const descriptionMatches =
+    descriptionSearch &&
+    descriptionSearch.tree === mergedTree &&
+    descriptionSearch.query === deferredSearchQuery
+      ? descriptionSearch.matches
+      : undefined;
+
   // Search filtering - show only matching nodes and their ancestors
   const filteredTree = useMemo(() => {
-    return filterTreeByQuery(typeFilteredTree, deferredSearchQuery);
-  }, [typeFilteredTree, deferredSearchQuery]);
+    return filterTreeByQuery(typeFilteredTree, deferredSearchQuery, descriptionMatches);
+  }, [typeFilteredTree, deferredSearchQuery, descriptionMatches]);
 
   // Count total nodes in filtered tree
   const searchResultCount = useMemo(() => {
@@ -123,7 +156,26 @@ export default function App() {
     }
   }, [removeMib, mibs]);
 
-  const handleBulkDownload = useCallback((selectedMibs: StoredMibData[]) => {
+  // File contents are not kept in memory; read them when they are asked for
+  const handleViewMib = useCallback(async (mib: StoredMibMeta) => {
+    try {
+      const [full] = await getMibsByIds([mib.id]);
+      if (full) setViewingMib(full);
+    } catch (error) {
+      console.error('Failed to read MIB content:', error);
+      toast.error(`✗ Failed to open ${mib.fileName}`);
+    }
+  }, []);
+
+  const handleBulkDownload = useCallback(async (selected: StoredMibMeta[]) => {
+    let selectedMibs: StoredMibData[];
+    try {
+      selectedMibs = await getMibsByIds(selected.map(mib => mib.id));
+    } catch (error) {
+      console.error('Failed to read MIB content:', error);
+      toast.error('✗ Failed to read the selected files');
+      return;
+    }
     selectedMibs.forEach(mib => {
       // Create a blob from the MIB file content
       const blob = new Blob([mib.content], { type: 'text/plain' });
@@ -376,7 +428,7 @@ export default function App() {
               <div className="flex-1 overflow-y-auto">
                 <SavedMibsList
                   mibs={mibs}
-                  onSelect={setViewingMib}
+                  onSelect={handleViewMib}
                   onDelete={handleDeleteMib}
                   onBulkDelete={handleBulkDelete}
                   onBulkDownload={handleBulkDownload}
@@ -454,7 +506,7 @@ export default function App() {
                 node={selectedNode}
                 onSelectNode={handleSelectNode}
                 mibs={mibs}
-                onViewMib={setViewingMib}
+                onViewMib={handleViewMib}
                 tree={mergedTree}
                 textualConventions={textualConventions}
               />
