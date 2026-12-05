@@ -15,6 +15,9 @@ const EMPTY_CHILDREN: MibNode[] = Object.freeze([]) as unknown as MibNode[];
 const OID_PAIR: [string, number | string] = ['', 0];
 
 export class MibTreeBuilder {
+  // Internal maps accumulate across a build, so a builder may build only once.
+  private used = false;
+
   // Nested Symbol Map: ModuleName -> (ObjectName -> TreeBuildNode)
   // Avoids concatenating `"ModuleName::ObjectName"` strings on every register and lookup.
   private moduleSymbols: Map<string, Map<string, TreeBuildNode>>;
@@ -90,6 +93,11 @@ export class MibTreeBuilder {
    * @throws Error if orphan nodes remain (missing MIB dependencies)
    */
   public buildTree(modules: ParsedModule[]): MibNode[] {
+    if (this.used) {
+      throw new Error('MibTreeBuilder is single-use: construct a new builder for each build.');
+    }
+    this.used = true;
+
     // Pass 1: Symbol Registration
     this.pass1_registerSymbols(modules);
 

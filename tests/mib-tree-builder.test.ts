@@ -209,13 +209,11 @@ describe('builder contract', () => {
   });
 
   // The builder accumulates state in its maps, so reusing an instance would
-  // merge two builds into one
+  // merge two builds into one; it refuses instead
   test('a builder instance is single use', () => {
     const builder = new MibTreeBuilder();
-    const first = flattenTree(builder.buildTree([parse(BASE, 'base.txt')])).length;
-    const second = flattenTree(builder.buildTree([parse(BASE, 'base.txt')])).length;
-    expect(second).toBeGreaterThanOrEqual(first);
-    expect(flattenTree(build([parse(BASE, 'base.txt')])).length).toBe(first);
+    builder.buildTree([parse(BASE, 'base.txt')]);
+    expect(() => builder.buildTree([parse(BASE, 'base.txt')])).toThrow(/single-use/);
   });
 
   test('carries the source module and file onto each node', () => {
