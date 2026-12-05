@@ -38,15 +38,13 @@ bun run build      # 型チェック後、dist/ へ本番ビルド
 
 ---
 
-## ドキュメント（英語）
+## 開発
 
-| ドキュメント | 内容 |
-|---|---|
-| [docs/ARCHITECTURE_EN.md](./docs/ARCHITECTURE_EN.md) | モジュール構成、データフロー、状態管理、描画、永続化 |
-| [docs/MIB_TREE_CONSTRUCTION_EN.md](./docs/MIB_TREE_CONSTRUCTION_EN.md) | MIB パース処理、3 パスツリー構築、競合検出の詳細 |
-| [docs/PERFORMANCE_EN.md](./docs/PERFORMANCE_EN.md) | ベンチマーク、メモリ使用量、最適化内容、設計上の不変条件、計測方法 |
-| [docs/INCREMENTAL_UPDATE_PROPOSAL_EN.md](./docs/INCREMENTAL_UPDATE_PROPOSAL_EN.md) | 差分ツリー更新の再評価と実装済み改善のまとめ |
-| [test-data/README.md](./test-data/README.md) | テスト用フィクスチャと大規模コーパス生成スクリプト |
+- [CLAUDE.md](./CLAUDE.md): ビルド・テスト・ベンチマークのコマンド
+- [tests/invariants.test.ts](./tests/invariants.test.ts): アーキテクチャ上のルール（モジュール境界、Worker メッセージ、パック済みツリー形式、行の高さ、パーサーのガード）。CI で検査されます
+- [test-data/README.md](./test-data/README.md): テスト用フィクスチャ、大規模コーパス生成スクリプト、ブラウザでの計測方法
+- 以前の詳細な設計ドキュメント（アーキテクチャ、ツリー構築、パフォーマンスの経緯）は git 履歴の [`511f008`](https://github.com/shmuto/mib-browser/tree/511f008/docs) にあります
+
 
 ---
 

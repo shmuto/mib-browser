@@ -560,6 +560,8 @@ END`,
 });
 
 describe('SMIv1 TRAP-TYPE', () => {
+  // Known limitation: the six generic traps currently land on snmp.0.<n>.
+  test.todo('generic RFC 1215 traps (ENTERPRISE snmp, 0-5) resolve to snmpTraps.<n+1> (1.3.6.1.6.3.1.1.5.<n+1>) per RFC 3584 3.1');
   const V1_TRAPS = `V1-TRAP-MIB DEFINITIONS ::= BEGIN
 IMPORTS OBJECT-TYPE, enterprises FROM RFC1155-SMI
         TRAP-TYPE FROM RFC-1215;
