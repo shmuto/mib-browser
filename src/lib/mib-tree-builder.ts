@@ -136,8 +136,15 @@ export class MibTreeBuilder {
 
       // Check IMPORTS information for this module
       const imports = this.importsMap.get(node.moduleName);
-      if (imports && imports.has(parentName)) {
-        missingMibs.add(imports.get(parentName)!);
+      const sourceModule = imports?.get(parentName);
+      // A source module that is loaded is not missing: it just does not
+      // define this symbol (e.g. LibreNMS ships ALCATEL-IND1-BASE for both
+      // AOS6 and AOS7, and each defines anchors the other lacks). Reporting
+      // it as missing would drop every module that imports it, not only the
+      // ones that need the absent symbol. Leave the node to be reported as
+      // unplaced instead.
+      if (sourceModule && !this.moduleSymbols.has(sourceModule)) {
+        missingMibs.add(sourceModule);
       }
     }
 
