@@ -10,11 +10,13 @@ import {
 } from '../lib/dropped-files';
 import TextInputModal from './TextInputModal';
 
+type UploadPhase = 'reading' | 'saving' | 'rebuilding';
+
 interface FileUploaderProps {
   onUpload: (file: File, forceUpload?: boolean, skipReload?: boolean) => Promise<UploadResult>;
   onUploadBatch?: (
     files: File[],
-    onProgress?: (processed: number, total: number, currentFile: string) => void
+    onProgress?: (processed: number, total: number, currentFile: string, phase?: UploadPhase) => void
   ) => Promise<Array<{ file: File; result: UploadResult }>>;
   onUploadFromText?: (content: string, fileName: string) => Promise<UploadResult>;
   onReload?: () => Promise<void>;
@@ -24,6 +26,7 @@ interface FileUploaderProps {
 interface UploadProgress {
   isUploading: boolean;
   isScanning: boolean;
+  phase: UploadPhase;
   currentFile: string;
   processedFiles: number;
   totalFiles: number;
@@ -32,6 +35,7 @@ interface UploadProgress {
 const IDLE_PROGRESS: UploadProgress = {
   isUploading: false,
   isScanning: false,
+  phase: 'reading',
   currentFile: '',
   processedFiles: 0,
   totalFiles: 0,
@@ -72,6 +76,7 @@ function FileUploader({ onUpload, onUploadBatch, onUploadFromText, onReload, onN
     setUploadProgress({
       isUploading: true,
       isScanning: false,
+      phase: 'reading',
       currentFile: file.name,
       processedFiles: fileIndex,
       totalFiles: totalFiles,
@@ -206,6 +211,7 @@ function FileUploader({ onUpload, onUploadBatch, onUploadFromText, onReload, onN
       setUploadProgress({
         isUploading: true,
         isScanning: false,
+        phase: 'reading',
         currentFile: '',
         processedFiles: 0,
         totalFiles: files.length,
@@ -213,10 +219,11 @@ function FileUploader({ onUpload, onUploadBatch, onUploadFromText, onReload, onN
 
       let allResults: Array<{ file: File; result: UploadResult }>;
       if (onUploadBatch) {
-        allResults = await onUploadBatch(files, (processedFiles, totalFiles, currentFile) => {
+        allResults = await onUploadBatch(files, (processedFiles, totalFiles, currentFile, phase = 'reading') => {
           setUploadProgress({
             isUploading: true,
             isScanning: false,
+            phase,
             currentFile,
             processedFiles,
             totalFiles,
@@ -237,11 +244,18 @@ function FileUploader({ onUpload, onUploadBatch, onUploadFromText, onReload, onN
 
       // Show summary
       showUploadSummary(allResults, { fromFolder });
+    } catch (error) {
+      console.error('Upload failed:', error);
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      toast.error(`✗ Upload failed: ${message}`);
+      if (onNotification) {
+        onNotification('error', 'Failed to upload MIB files', [message]);
+      }
     } finally {
       // Reset upload progress
       setUploadProgress(IDLE_PROGRESS);
     }
-  }, [onUploadBatch, processFiles, onReload, showUploadSummary]);
+  }, [onUploadBatch, processFiles, onReload, showUploadSummary, onNotification]);
 
   const handleFileSelect = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
@@ -368,19 +382,31 @@ function FileUploader({ onUpload, onUploadBatch, onUploadFromText, onReload, onN
         <>
           <LoaderCircle className="mx-auto mb-4 text-blue-500 animate-spin" size={48} />
           <p className="text-lg font-medium text-gray-700 mb-2">
-            Processing MIB files...
+            {uploadProgress.phase === 'saving'
+              ? 'Saving MIB files...'
+              : uploadProgress.phase === 'rebuilding'
+                ? 'Rebuilding MIB tree...'
+                : 'Processing MIB files...'}
           </p>
           <p className="text-sm text-gray-600 mb-4">
-            {uploadProgress.currentFile && (
+            {uploadProgress.phase === 'reading' && uploadProgress.currentFile && (
               <span className="block mb-1">Current: {uploadProgress.currentFile}</span>
             )}
-            <span>{uploadProgress.processedFiles} / {uploadProgress.totalFiles} files</span>
+            <span>
+              {uploadProgress.phase === 'saving'
+                ? `Saving ${uploadProgress.totalFiles} file${uploadProgress.totalFiles === 1 ? '' : 's'} to storage...`
+                : uploadProgress.phase === 'rebuilding'
+                  ? 'Building merged OID tree...'
+                  : `${uploadProgress.processedFiles} / ${uploadProgress.totalFiles} files`}
+            </span>
           </p>
 
           {/* Progress bar */}
           <div className="w-full bg-gray-200 rounded-full h-2.5 mb-4">
             <div
-              className="bg-blue-500 h-2.5 rounded-full transition-all duration-300"
+              className={`bg-blue-500 h-2.5 rounded-full transition-all duration-300 ${
+                uploadProgress.phase !== 'reading' ? 'animate-pulse' : ''
+              }`}
               style={{ width: `${progressPercentage}%` }}
             ></div>
           </div>

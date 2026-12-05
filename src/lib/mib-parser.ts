@@ -875,26 +875,40 @@ const PARENT_NAMED_RE = /^([A-Za-z][\w-]*)\(\d+\)$/;
 const SUBID_NAMED_RE = /^[\w-]+\((\d+)\)$/;
 const PLAIN_DIGITS_RE = /^\d+$/;
 
+function isWhitespaceCode(code: number): boolean {
+  return (
+    code === 32 ||
+    (code >= 9 && code <= 13) ||
+    code === 0x00a0 ||
+    code === 0xfeff ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0x1680
+  );
+}
+
 /**
  * Parse OID block content like "{ org ieee(111) lan-man-stds(802) 1 }"
  * Handles both simple format "{ parent subid }" and named number format "{ parent name(num) ... }"
  * @returns { parent: string, subids: number[] } or null if parsing fails
  */
 function parseOidBlock(blockContent: string): { parent: string; subids: number[] } | null {
-  // Strip outer braces and whitespace without regex allocations
-  let start = 0;
-  let end = blockContent.length;
-  while (start < end && blockContent.charCodeAt(start) <= 32) start++;
-  if (start < end && blockContent.charCodeAt(start) === 123 /* { */) start++;
-  while (end > start && blockContent.charCodeAt(end - 1) <= 32) end--;
-  if (end > start && blockContent.charCodeAt(end - 1) === 125 /* } */) end--;
-  while (start < end && blockContent.charCodeAt(start) <= 32) start++;
-  while (end > start && blockContent.charCodeAt(end - 1) <= 32) end--;
+  // Trim using String.prototype.trim() so all \s whitespace (including NBSP
+  // U+00A0 from copy-pasted vendor MIBs) is stripped consistently with /\s+/.
+  const trimmed = blockContent.trim();
+  if (trimmed.length === 0) return null;
 
-  if (start >= end) return null;
+  const start = trimmed.charCodeAt(0) === 123 /* { */ ? 1 : 0;
+  const end = trimmed.charCodeAt(trimmed.length - 1) === 125 /* } */ ? trimmed.length - 1 : trimmed.length;
+  const cleaned = trimmed.slice(start, end).trim();
+  if (cleaned.length === 0) return null;
 
   // Split by whitespace (handling multiline)
-  const parts = blockContent.slice(start, end).split(/\s+/);
+  const parts = cleaned.split(/\s+/);
   if (parts.length < 2) return null;
 
   // The first element names the node the rest hangs off, and it may be written
@@ -956,13 +970,8 @@ function readPrecedingIdentifier(
   requireLineStart: boolean
 ): { name: string; start: number } | null {
   let end = keywordIndex;
-  while (end > 0) {
-    const code = text.charCodeAt(end - 1);
-    if (code === 32 || code === 9 || code === 10 || code === 13) {
-      end--;
-    } else {
-      break;
-    }
+  while (end > 0 && isWhitespaceCode(text.charCodeAt(end - 1))) {
+    end--;
   }
   // At least one whitespace character must separate the name from the keyword
   if (end === keywordIndex || end === 0) return null;
@@ -1005,13 +1014,8 @@ function findNextOidAssignment(
     if (assignIdx === -1) return null;
 
     let bracePos = assignIdx + 3;
-    while (bracePos < masked.length) {
-      const code = masked.charCodeAt(bracePos);
-      if (code === 32 || code === 9 || code === 10 || code === 13) {
-        bracePos++;
-      } else {
-        break;
-      }
+    while (bracePos < masked.length && isWhitespaceCode(masked.charCodeAt(bracePos))) {
+      bracePos++;
     }
 
     if (bracePos < masked.length && masked.charCodeAt(bracePos) === 123 /* { */) {

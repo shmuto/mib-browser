@@ -29,6 +29,10 @@ const pendingRequests = new Map<number, (error: Error) => void>();
 // Ids whose content the worker has already parsed and cached
 let idsKnownToWorker = new Set<string>();
 
+// Ids invalidated while each in-flight request is running, so a stale
+// `cachedIds` list from that request cannot mark them as cached again.
+const invalidatedDuringRequest = new Map<number, Set<string>>();
+
 function getWorker(): Worker | null {
   if (workerUnavailable) return null;
   if (worker) return worker;
@@ -53,6 +57,7 @@ function resetWorker(reason = 'The rebuild worker stopped unexpectedly'): void {
   worker?.terminate();
   worker = null;
   idsKnownToWorker = new Set();
+  invalidatedDuringRequest.clear();
 
   // Fail everything that was waiting on the worker we just dropped
   const waiting = Array.from(pendingRequests.values());
@@ -67,6 +72,9 @@ function resetWorker(reason = 'The rebuild worker stopped unexpectedly'): void {
 export function invalidateCachedMibs(ids: Iterable<string>): void {
   for (const id of ids) {
     idsKnownToWorker.delete(id);
+    for (const invalidated of invalidatedDuringRequest.values()) {
+      invalidated.add(id);
+    }
   }
 }
 
@@ -86,6 +94,7 @@ function postRebuild(
   onResult: ResultHandler
 ): Promise<RebuildResult> {
   const requestId = nextRequestId++;
+  invalidatedDuringRequest.set(requestId, new Set());
 
   return new Promise((resolve, reject) => {
     let received: RebuildResult | null = null;
@@ -93,10 +102,12 @@ function postRebuild(
     const cleanup = () => {
       activeWorker.removeEventListener('message', handler);
       pendingRequests.delete(requestId);
+      invalidatedDuringRequest.delete(requestId);
     };
 
     pendingRequests.set(requestId, error => {
       activeWorker.removeEventListener('message', handler);
+      invalidatedDuringRequest.delete(requestId);
       reject(error);
     });
 
@@ -120,7 +131,14 @@ function postRebuild(
 
         // The caller has to resend with content; do not publish this one
         if (!result.missingContentIds?.length) {
-          idsKnownToWorker = new Set(result.cachedIds);
+          const nextKnown = new Set(result.cachedIds);
+          const invalidated = invalidatedDuringRequest.get(requestId);
+          if (invalidated) {
+            for (const id of invalidated) {
+              nextKnown.delete(id);
+            }
+          }
+          idsKnownToWorker = nextKnown;
           onResult(result);
         }
         return;

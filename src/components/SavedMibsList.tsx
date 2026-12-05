@@ -55,8 +55,11 @@ function SavedMibsList({
 }: SavedMibsListProps) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [searchQuery, setSearchQuery] = useState('');
-  const [sortField, setSortField] = useState<SortField>('uploadedAt');
-  const [sortOrder, setSortOrder] = useState<SortOrder>('desc');
+  const [sort, setSort] = useState<{ field: SortField; order: SortOrder }>({
+    field: 'uploadedAt',
+    order: 'desc',
+  });
+  const { field: sortField, order: sortOrder } = sort;
 
   // Confirm modal state
   const [confirmModal, setConfirmModal] = useState<{
@@ -159,14 +162,11 @@ function SavedMibsList({
   }, [selectedIds, mibs, onBulkDownload]);
 
   const handleSort = useCallback((field: SortField) => {
-    setSortField(prevField => {
-      if (prevField === field) {
-        setSortOrder(prevOrder => (prevOrder === 'asc' ? 'desc' : 'asc'));
-        return prevField;
-      }
-      setSortOrder('asc');
-      return field;
-    });
+    setSort(prev =>
+      prev.field === field
+        ? { field, order: prev.order === 'asc' ? 'desc' : 'asc' }
+        : { field, order: 'asc' }
+    );
   }, []);
 
   if (mibs.length === 0) {

@@ -284,13 +284,29 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
   // main-thread parsing, and duplicate rebuilds when non-MIB files are skipped.
   const uploadMibs = useCallback(async (
     files: File[],
-    onProgress?: (processed: number, total: number, currentFile: string) => void
+    onProgress?: (
+      processed: number,
+      total: number,
+      currentFile: string,
+      phase?: 'reading' | 'saving' | 'rebuilding'
+    ) => void
   ): Promise<Array<{ file: File; result: UploadResult }>> => {
     const results: Array<{ file: File; result: UploadResult }> = [];
     if (files.length === 0) return results;
 
     // Look up existing records for all file names in one readonly transaction
-    const existingByFileName = await getMibsByFileNames(files.map(f => f.name));
+    let existingByFileName: Map<string, StoredMibData>;
+    try {
+      existingByFileName = await getMibsByFileNames(files.map(f => f.name));
+    } catch (error) {
+      console.error('Failed to look up existing MIBs:', error);
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      return files.map(file => ({
+        file,
+        result: { success: false, error: message },
+      }));
+    }
+
     const toSaveByFileName = new Map<string, StoredMibData>();
     const savedIds = new Set<string>();
     const now = Date.now();
@@ -353,18 +369,42 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
         results.push({ file, result: { success: true } });
       }
 
-      onProgress?.(processed, files.length, batch[batch.length - 1].name);
+      onProgress?.(processed, files.length, batch[batch.length - 1].name, 'reading');
     }
 
+    const markQueuedAsFailed = (message: string) => {
+      for (const entry of results) {
+        if (entry.result.success) {
+          entry.result = { success: false, error: message };
+        }
+      }
+    };
+
     if (toSaveByFileName.size > 0) {
-      await saveMibs(Array.from(toSaveByFileName.values()));
+      onProgress?.(files.length, files.length, '', 'saving');
+      try {
+        await saveMibs(Array.from(toSaveByFileName.values()));
+      } catch (error) {
+        console.error('Failed to save uploaded MIBs:', error);
+        const message = error instanceof Error ? error.message : 'Failed to save MIBs to storage';
+        markQueuedAsFailed(message);
+        return results;
+      }
+
       invalidateCachedMibs(savedIds);
 
+      onProgress?.(files.length, files.length, '', 'rebuilding');
       try {
         await rebuildAllTrees();
       } catch (error) {
         console.error('Failed to rebuild after batch upload:', error);
-        await loadData();
+        const message = error instanceof Error ? error.message : 'Failed to rebuild MIB tree';
+        try {
+          await loadData();
+        } catch (reloadError) {
+          console.error('Failed to reload data after rebuild failure:', reloadError);
+        }
+        markQueuedAsFailed(`Failed to rebuild tree: ${message}`);
       }
     }
 
