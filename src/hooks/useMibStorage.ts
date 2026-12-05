@@ -3,14 +3,24 @@
  */
 
 import { useState, useEffect, useCallback } from 'react';
-import type { StoredMibData, StorageInfo, UploadResult, MibNode, MibConflict, TextualConvention } from '../types/mib';
+import type {
+  StoredMibData,
+  StoredMibMetadata,
+  StorageInfo,
+  UploadResult,
+  MibNode,
+  MibConflict,
+  TextualConvention,
+} from '../types/mib';
 import {
-  getAllMibs,
+  getAllMibMetadata,
+  getMibContents,
   getMibByFileName,
   getMibsByFileNames,
   countMibs,
   saveMib,
   saveMibs,
+  saveMibMetadata,
   deleteMib,
   deleteMibs,
   getStorageInfo,
@@ -21,7 +31,7 @@ import {
 } from '../lib/indexeddb';
 import { generateId } from '../lib/storage';
 import { validateMibContent } from '../lib/mib-parser';
-import { requestRebuild, invalidateCachedMibs } from '../lib/rebuild-client';
+import { requestRebuild, invalidateCachedMibs, clearRebuildCache } from '../lib/rebuild-client';
 import type { RebuildFileResult, RebuildResult } from '../lib/rebuild';
 
 interface UseMibStorageOptions {
@@ -68,7 +78,7 @@ function conflictsEqual(a: MibConflict[] | undefined, b: MibConflict[] | undefin
   return true;
 }
 
-function hasFileBookkeepingChanged(mib: StoredMibData, file: RebuildFileResult): boolean {
+function hasFileBookkeepingChanged(mib: StoredMibMetadata, file: RebuildFileResult): boolean {
   return (
     mib.nodeCount !== file.nodeCount ||
     mib.error !== file.error ||
@@ -78,10 +88,13 @@ function hasFileBookkeepingChanged(mib: StoredMibData, file: RebuildFileResult):
 }
 
 const FILE_READ_CONCURRENCY = 16;
+// Flush buffered upload contents to IndexedDB every N files so a large folder
+// import (hundreds of MIBs) does not pin all raw file texts in memory at once.
+const UPLOAD_SAVE_CHUNK_SIZE = 64;
 
 export function useMibStorage(options: UseMibStorageOptions = {}) {
   const { onNotification } = options;
-  const [mibs, setMibs] = useState<StoredMibData[]>([]);
+  const [mibs, setMibs] = useState<StoredMibMetadata[]>([]);
   const [mergedTree, setMergedTree] = useState<MibNode[]>([]);
   // undefined = not stored with this tree (built before they were persisted)
   const [textualConventions, setTextualConventions] = useState<TextualConvention[] | undefined>(undefined);
@@ -92,32 +105,11 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
   });
   const [loading, setLoading] = useState(true);
 
-  // Initial load
-  useEffect(() => {
-    // Clear data if ?reset=true URL parameter exists
-    // Security: Only process whitelisted parameters (currently only 'reset')
-    const urlParams = new URLSearchParams(window.location.search);
-    const resetParam = urlParams.get('reset');
-    if (resetParam === 'true') {
-      // Remove reset parameter from URL
-      urlParams.delete('reset');
-      const newUrl = urlParams.toString()
-        ? `${window.location.pathname}?${urlParams.toString()}`
-        : window.location.pathname;
-      window.history.replaceState({}, '', newUrl);
-
-      // Clear data then load
-      clearAllMibs().then(() => clearMergedTree()).then(() => loadData());
-    } else {
-      loadData();
-    }
-  }, []);
-
   // Push freshly built data into React state.
   // Called before the merged tree is persisted so the UI does not wait on the
   // slowest step of a rebuild.
   const publishState = useCallback((
-    nextMibs: StoredMibData[],
+    nextMibs: StoredMibMetadata[],
     nextTree: MibNode[],
     nextTcs: TextualConvention[] | undefined,
     nextTreeByteSize?: number
@@ -139,8 +131,9 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
       // Attempt migration from LocalStorage
       await migrateFromLocalStorage();
 
-      // Load MIBs from IndexedDB
-      const loadedMibs = await getAllMibs();
+      // Load MIB metadata only from IndexedDB (raw file texts stay on disk
+      // until viewed, downloaded, or sent to the rebuild worker)
+      const loadedMibs = await getAllMibMetadata();
       setMibs(loadedMibs);
 
       // Load merged tree
@@ -158,12 +151,34 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
     }
   }, []);
 
+  // Initial load
+  useEffect(() => {
+    // Clear data if ?reset=true URL parameter exists
+    // Security: Only process whitelisted parameters (currently only 'reset')
+    const urlParams = new URLSearchParams(window.location.search);
+    const resetParam = urlParams.get('reset');
+    if (resetParam === 'true') {
+      // Remove reset parameter from URL
+      urlParams.delete('reset');
+      const newUrl = urlParams.toString()
+        ? `${window.location.pathname}?${urlParams.toString()}`
+        : window.location.pathname;
+      window.history.replaceState({}, '', newUrl);
+
+      // Clear data and worker cache then load
+      clearRebuildCache();
+      clearAllMibs().then(() => clearMergedTree()).then(() => loadData());
+    } else {
+      loadData();
+    }
+  }, [loadData]);
+
   // Rebuild the merged tree from every stored MIB.
   // The parse, the tree build and the tree write all happen in a Web Worker, so
-  // the main thread only reads the records, applies the per-file bookkeeping the
-  // worker sends back, and renders.
+  // the main thread only reads metadata (plus raw text for uncached files),
+  // applies the per-file bookkeeping the worker sends back, and renders.
   const rebuildAllTrees = useCallback(async (): Promise<void> => {
-    const allMibs = await getAllMibs();
+    const allMibs = await getAllMibMetadata();
     const mibsById = new Map(allMibs.map(mib => [mib.id, mib]));
     const changedIds = new Set<string>();
     let storageUpdated = false;
@@ -188,7 +203,7 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
       publishState(allMibs, result.tree, result.textualConventions, result.treeByteSize);
     };
 
-    const result = await requestRebuild(allMibs, applyResult);
+    const result = await requestRebuild(allMibs, applyResult, getMibContents);
 
     if (!storageUpdated) {
       getStorageInfo(allMibs, result.treeByteSize)
@@ -196,16 +211,15 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
         .catch(() => { /* usage figures are cosmetic */ });
     }
 
-    // Persist only records whose bookkeeping actually changed (the worker has
-    // already written the tree). Avoids rewriting megabytes of unchanged MIB
-    // content on the main thread after adding or removing a single file.
+    // Persist only metadata records whose bookkeeping actually changed (the
+    // worker has already written the tree, and raw file text lives separately).
     if (changedIds.size > 0) {
-      const changed: StoredMibData[] = [];
+      const changed: StoredMibMetadata[] = [];
       for (const id of changedIds) {
         const mib = mibsById.get(id);
         if (mib) changed.push(mib);
       }
-      await saveMibs(changed);
+      await saveMibMetadata(changed);
     }
 
     // Notify about files whose definitions could not all be placed. They are
@@ -294,9 +308,9 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
     }
   }, [loadData, rebuildAllTrees]);
 
-  // Batch-upload multiple MIB files in a single lookup + save transaction, then
-  // rebuild once. Avoids N*2 individual IndexedDB transactions, redundant
-  // main-thread parsing, and duplicate rebuilds when non-MIB files are skipped.
+  // Batch-upload multiple MIB files in bounded save chunks, then rebuild once.
+  // Flushing chunks to IndexedDB keeps peak memory bounded even on large folder
+  // imports while avoiding per-file transactions and redundant rebuilds.
   const uploadMibs = useCallback(async (
     files: File[],
     onProgress?: (
@@ -309,8 +323,8 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
     const results: Array<{ file: File; result: UploadResult }> = [];
     if (files.length === 0) return results;
 
-    // Look up existing records for all file names in one readonly transaction
-    let existingByFileName: Map<string, StoredMibData>;
+    // Look up existing metadata for all file names in one readonly transaction
+    let existingByFileName: Map<string, StoredMibMetadata>;
     try {
       existingByFileName = await getMibsByFileNames(files.map(f => f.name));
     } catch (error) {
@@ -322,10 +336,36 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
       }));
     }
 
-    const toSaveByFileName = new Map<string, StoredMibData>();
+    const pendingChunk = new Map<string, StoredMibData>();
+    const pendingResultIndices: number[] = [];
     const savedIds = new Set<string>();
     const now = Date.now();
     let processed = 0;
+
+    const flushPendingChunk = async (): Promise<boolean> => {
+      if (pendingChunk.size === 0) return true;
+      const chunkRecords = Array.from(pendingChunk.values());
+      const chunkIndices = pendingResultIndices.splice(0, pendingResultIndices.length);
+      pendingChunk.clear();
+
+      onProgress?.(processed, files.length, '', 'saving');
+      try {
+        await saveMibs(chunkRecords);
+        for (const rec of chunkRecords) {
+          savedIds.add(rec.id);
+          const { content: _content, ...metadata } = rec;
+          existingByFileName.set(rec.fileName, metadata);
+        }
+        return true;
+      } catch (error) {
+        console.error('Failed to save uploaded MIBs:', error);
+        const message = error instanceof Error ? error.message : 'Failed to save MIBs to storage';
+        for (const idx of chunkIndices) {
+          results[idx].result = { success: false, error: message };
+        }
+        return false;
+      }
+    };
 
     for (let offset = 0; offset < files.length; offset += FILE_READ_CONCURRENCY) {
       const batch = files.slice(offset, offset + FILE_READ_CONCURRENCY);
@@ -366,7 +406,7 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
           continue;
         }
 
-        const existing = toSaveByFileName.get(file.name) ?? existingByFileName.get(file.name);
+        const existing = pendingChunk.get(file.name) ?? existingByFileName.get(file.name);
         const mibData: StoredMibData = {
           id: existing ? existing.id : generateId(),
           fileName: file.name,
@@ -379,15 +419,31 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
           conflicts: undefined,
         };
 
-        toSaveByFileName.set(file.name, mibData);
-        savedIds.add(mibData.id);
+        pendingChunk.set(file.name, mibData);
+        pendingResultIndices.push(results.length);
         results.push({ file, result: { success: true } });
       }
 
       onProgress?.(processed, files.length, batch[batch.length - 1].name, 'reading');
+
+      if (pendingChunk.size >= UPLOAD_SAVE_CHUNK_SIZE) {
+        const ok = await flushPendingChunk();
+        if (!ok) {
+          // Stop reading more files if storage is failing (e.g. quota exceeded)
+          for (let rem = offset + FILE_READ_CONCURRENCY; rem < files.length; rem++) {
+            results.push({
+              file: files[rem],
+              result: { success: false, error: 'Failed to save MIBs to storage' },
+            });
+          }
+          break;
+        }
+      }
     }
 
-    const markQueuedAsFailed = (message: string) => {
+    await flushPendingChunk();
+
+    const markSavedAsFailed = (message: string) => {
       for (const entry of results) {
         if (entry.result.success) {
           entry.result = { success: false, error: message };
@@ -395,17 +451,7 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
       }
     };
 
-    if (toSaveByFileName.size > 0) {
-      onProgress?.(files.length, files.length, '', 'saving');
-      try {
-        await saveMibs(Array.from(toSaveByFileName.values()));
-      } catch (error) {
-        console.error('Failed to save uploaded MIBs:', error);
-        const message = error instanceof Error ? error.message : 'Failed to save MIBs to storage';
-        markQueuedAsFailed(message);
-        return results;
-      }
-
+    if (savedIds.size > 0) {
       invalidateCachedMibs(savedIds);
 
       onProgress?.(files.length, files.length, '', 'rebuilding');
@@ -419,7 +465,7 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
         } catch (reloadError) {
           console.error('Failed to reload data after rebuild failure:', reloadError);
         }
-        markQueuedAsFailed(`Failed to rebuild tree: ${message}`);
+        markSavedAsFailed(`Failed to rebuild tree: ${message}`);
       }
     }
 
@@ -441,7 +487,8 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
           await loadData();
         }
       } else {
-        // Clear tree if no MIBs remain
+        // Clear tree and release worker cache if no MIBs remain
+        clearRebuildCache();
         await clearMergedTree();
         await loadData();
       }
@@ -465,7 +512,8 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
           await loadData();
         }
       } else {
-        // Clear tree if no MIBs remain
+        // Clear tree and release worker cache if no MIBs remain
+        clearRebuildCache();
         await clearMergedTree();
         await loadData();
       }
@@ -533,6 +581,7 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
   // Clear all MIBs and tree
   const clearAll = useCallback(async (): Promise<void> => {
     try {
+      clearRebuildCache();
       await clearAllMibs();
       await clearMergedTree();
       await loadData();

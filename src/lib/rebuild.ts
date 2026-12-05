@@ -61,15 +61,51 @@ export interface RebuildResult {
   treeByteSize?: number;
 }
 
+export interface RunRebuildOptions {
+  /** Custom persistence hook (used by the worker to persist an already-packed tree) */
+  persistTree?: (tree: MibNode[], textualConventions: TextualConvention[]) => Promise<number | void>;
+}
+
+/**
+ * Compact 128-bit + length content fingerprint.
+ *
+ * Lets `parseCache` detect content changes without pinning tens of megabytes
+ * of raw MIB source text in the worker heap for the entire session.
+ */
+function fingerprintContent(content: string): string {
+  const len = content.length;
+  let h1 = 0x811c9dc5 ^ len;
+  let h2 = 0x01000193 ^ len;
+  let h3 = 0x9e3779b9 ^ len;
+  let h4 = 0x85ebca6b ^ len;
+
+  for (let i = 0; i < len; i++) {
+    const c = content.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+    h3 = Math.imul(h3 ^ (c ^ (i >>> 8)), 0xc2b2ae35);
+    h4 = Math.imul((h4 + c) ^ (h1 >>> 16), 0x27d4eb2d);
+  }
+
+  return `${len}:${h1 >>> 0}:${h2 >>> 0}:${h3 >>> 0}:${h4 >>> 0}`;
+}
+
 // Parsed modules from earlier in this session, keyed by MIB id. Only the file
 // that changed can have a different body, so the rest are reused. Held in
 // memory on purpose: a page reload does not rebuild - it renders the stored
 // tree - so persisting this would buy nothing and cost a serialization round trip.
-const parseCache = new Map<string, { content: string; module: ParsedModule }>();
+// Only a compact fingerprint (not the raw MIB text) is kept alongside each
+// parsed module.
+const parseCache = new Map<string, { fingerprint: string; module: ParsedModule }>();
 
 /** Seed the cache with a parse that has already been done elsewhere */
 export function primeParseCache(id: string, content: string, module: ParsedModule): void {
-  parseCache.set(id, { content, module });
+  parseCache.set(id, { fingerprint: fingerprintContent(content), module });
+}
+
+/** Drop all cached parses (e.g. when the user clears all stored MIBs) */
+export function clearParseCache(): void {
+  parseCache.clear();
 }
 
 function getCachedIds(): string[] {
@@ -84,7 +120,8 @@ function getCachedIds(): string[] {
  */
 export async function runRebuild(
   input: RebuildInput,
-  onResult?: (result: RebuildResult) => void
+  onResult?: (result: RebuildResult) => void,
+  options?: RunRebuildOptions
 ): Promise<RebuildResult> {
   const { mibs } = input;
 
@@ -110,14 +147,15 @@ export async function runRebuild(
       continue;
     }
 
-    if (cached && cached.content === mib.content) {
+    const fingerprint = fingerprintContent(mib.content);
+    if (cached && cached.fingerprint === fingerprint) {
       allModules.push(cached.module);
       continue;
     }
 
     try {
       const module = parseMibModule(mib.content, mib.fileName);
-      parseCache.set(mib.id, { content: mib.content, module });
+      parseCache.set(mib.id, { fingerprint, module });
       allModules.push(module);
     } catch (error) {
       // The file name is passed as its own argument, not interpolated into
@@ -439,12 +477,27 @@ export async function runRebuild(
     fileName => !errorFiles.has(fileName)
   );
 
+  const files = Array.from(fileResults.values()).filter(f => mibsById.has(f.id));
+  const errorFileList = Array.from(errorFiles);
+
+  // Release temporary bookkeeping maps before packing and persisting the tree
+  firstNodeByOid.clear();
+  sharedOids.clear();
+  nodeByModuleAndName?.clear();
+  objectsByFile.clear();
+  builtModuleByFileName.clear();
+  mibsByModuleName.clear();
+  nodeCountByFile.clear();
+  oidCollisionsByFile.clear();
+  unplacedByFile.clear();
+  fileResults.clear();
+
   const result: RebuildResult = {
     ok: true,
     tree,
     textualConventions,
-    files: Array.from(fileResults.values()).filter(f => mibsById.has(f.id)),
-    errorFiles: Array.from(errorFiles),
+    files,
+    errorFiles: errorFileList,
     unplacedFiles: unplacedFiles.length > 0 ? unplacedFiles : undefined,
     cachedIds: getCachedIds(),
   };
@@ -453,7 +506,8 @@ export async function runRebuild(
   // step and nothing on screen depends on it having finished
   onResult?.(result);
 
-  const savedBytes = await saveMergedTree(tree, textualConventions);
+  const persist = options?.persistTree ?? saveMergedTree;
+  const savedBytes = await persist(tree, textualConventions);
   if (typeof savedBytes === 'number') {
     result.treeByteSize = savedBytes;
   }

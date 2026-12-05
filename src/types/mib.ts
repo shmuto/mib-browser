@@ -15,11 +15,10 @@ export interface MibNode {
   variables?: string[];     // Objects carried by a notification (SMIv1 VARIABLES / SMIv2 OBJECTS)
 }
 
-// MIB data for storage
-export interface StoredMibData {
+// Metadata for a stored MIB (without the raw file text, which is loaded on demand)
+export interface StoredMibMetadata {
   id: string;               // Unique ID (UUID)
   fileName: string;         // File name
-  content: string;          // Original MIB file content
   nodeCount: number;        // Number of nodes contributed by this MIB
   uploadedAt: number;       // Upload timestamp
   lastAccessedAt: number;   // Last access timestamp
@@ -28,6 +27,11 @@ export interface StoredMibData {
   conflicts?: MibConflict[]; // Conflicts with other MIBs (if any)
   error?: string;           // Error message if tree building failed
   missingDependencies?: string[]; // List of missing MIB dependencies
+}
+
+// MIB data for storage (metadata + raw MIB file content)
+export interface StoredMibData extends StoredMibMetadata {
+  content: string;          // Original MIB file content
 }
 
 // Storage information

@@ -1,60 +1,35 @@
-import { memo, useState, useMemo, useRef, useCallback } from 'react';
+import { memo, useState, useMemo, useEffect, useCallback } from 'react';
 import { Copy, Check } from 'lucide-react';
 import toast from 'react-hot-toast';
-import type { MibNode, StoredMibData, TextualConvention } from '../types/mib';
+import type { MibNode, StoredMibMetadata, TextualConvention } from '../types/mib';
 import OidBreadcrumb from './OidBreadcrumb';
 import { parseMibModule, parseSyntaxValues } from '../lib/mib-parser';
+import { getMibContents } from '../lib/indexeddb';
 
-// TEXTUAL-CONVENTION index: type name -> definition.
-// Parsing every stored MIB is expensive, so the index is built once per MIB
-// list (and only the first time a node with a SYNTAX is actually selected).
-interface TcIndex {
-  mibs: StoredMibData[];
-  byName: Map<string, TextualConvention>;
-}
+// Single-pass DFS lookup for a notification's varbind names.
+// Stops as soon as every requested variable is found, avoiding retaining a
+// full-tree Map of all 60k+ nodes in memory (and avoiding leaking previous
+// trees after rebuilds).
+function findNodesByNames(tree: MibNode[], names: string[]): Map<string, MibNode> {
+  const found = new Map<string, MibNode>();
+  if (names.length === 0) return found;
 
-function buildTcIndex(mibs: StoredMibData[]): TcIndex {
-  const byName = new Map<string, TextualConvention>();
-
-  for (const mib of mibs) {
-    if (!mib.content) continue;
-    try {
-      const parsed = parseMibModule(mib.content, mib.fileName);
-      if (!parsed.textualConventions) continue;
-      for (const tc of parsed.textualConventions) {
-        // First definition wins, matching the previous first-match-by-file order
-        if (!byName.has(tc.name)) {
-          byName.set(tc.name, tc);
-        }
-      }
-    } catch {
-      // Ignore parse errors
-    }
-  }
-
-  return { mibs, byName };
-}
-
-// Lazy per-tree node-by-name index for resolving notification varbinds in O(1)
-// instead of walking the entire tree on every notification click.
-interface NodeNameIndex {
-  tree: MibNode[];
-  byName: Map<string, MibNode>;
-}
-
-function buildNodeNameIndex(tree: MibNode[]): NodeNameIndex {
-  const byName = new Map<string, MibNode>();
+  const targets = new Set(names);
   const stack: MibNode[] = [];
-  for (let i = 0; i < tree.length; i++) stack.push(tree[i]);
-  while (stack.length > 0) {
+  for (let i = tree.length - 1; i >= 0; i--) stack.push(tree[i]);
+
+  while (stack.length > 0 && found.size < targets.size) {
     const current = stack.pop()!;
-    if (!byName.has(current.name)) {
-      byName.set(current.name, current);
+    if (targets.has(current.name) && !found.has(current.name)) {
+      found.set(current.name, current);
     }
     const children = current.children;
-    for (let i = 0; i < children.length; i++) stack.push(children[i]);
+    for (let i = children.length - 1; i >= 0; i--) {
+      stack.push(children[i]);
+    }
   }
-  return { tree, byName };
+
+  return found;
 }
 
 interface CopyButtonProps {
@@ -80,8 +55,8 @@ function CopyButton({ fieldName, text, copiedField, onCopy }: CopyButtonProps) {
 interface NodeDetailsProps {
   node: MibNode | null;
   onSelectNode?: (node: MibNode) => void;
-  mibs: StoredMibData[];
-  onViewMib?: (mib: StoredMibData) => void;
+  mibs: StoredMibMetadata[];
+  onViewMib?: (mib: StoredMibMetadata) => void;
   tree: MibNode[];
   /** Collected during the tree rebuild. Undefined for trees stored before they were persisted. */
   textualConventions?: TextualConvention[];
@@ -89,8 +64,8 @@ interface NodeDetailsProps {
 
 function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree, textualConventions }: NodeDetailsProps) {
   const [copiedField, setCopiedField] = useState<string | null>(null);
-  const tcIndexRef = useRef<TcIndex | null>(null);
-  const nodeNameIndexRef = useRef<NodeNameIndex | null>(null);
+  // Fallback TC index populated lazily only for legacy trees saved before TCs were persisted
+  const [fallbackTcIndex, setFallbackTcIndex] = useState<Map<string, TextualConvention> | null>(null);
 
   // Index the TEXTUAL-CONVENTIONs that came with the tree
   const storedTcIndex = useMemo(() => {
@@ -103,10 +78,49 @@ function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree, textualConvent
     return byName;
   }, [textualConventions]);
 
+  // Fallback for a tree stored before TEXTUAL-CONVENTIONs were persisted:
+  // load and parse MIBs lazily only when needed, and clear when no longer used.
+  const needsLegacyTcFallback = !storedTcIndex && Boolean(node?.syntax) && mibs.length > 0;
+  useEffect(() => {
+    if (storedTcIndex || mibs.length === 0) {
+      setFallbackTcIndex(null);
+      return;
+    }
+    if (!needsLegacyTcFallback) return;
+
+    let cancelled = false;
+    getMibContents(mibs.map(m => m.id))
+      .then(contents => {
+        if (cancelled) return;
+        const byName = new Map<string, TextualConvention>();
+        for (const mib of mibs) {
+          const content = contents.get(mib.id);
+          if (!content) continue;
+          try {
+            const parsed = parseMibModule(content, mib.fileName);
+            if (!parsed.textualConventions) continue;
+            for (const tc of parsed.textualConventions) {
+              if (!byName.has(tc.name)) {
+                byName.set(tc.name, tc);
+              }
+            }
+          } catch {
+            // Ignore parse errors
+          }
+        }
+        setFallbackTcIndex(byName);
+      })
+      .catch(() => { /* ignore */ });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [storedTcIndex, needsLegacyTcFallback, mibs]);
+
   // Index MIBs by fileName and mibName for O(1) source-file lookup
   const mibLookup = useMemo(() => {
-    const byFileName = new Map<string, StoredMibData>();
-    const byMibName = new Map<string, StoredMibData>();
+    const byFileName = new Map<string, StoredMibMetadata>();
+    const byMibName = new Map<string, StoredMibMetadata>();
     for (const mib of mibs) {
       if (!byFileName.has(mib.fileName)) byFileName.set(mib.fileName, mib);
       if (mib.mibName && !byMibName.has(mib.mibName)) byMibName.set(mib.mibName, mib);
@@ -135,32 +149,15 @@ function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree, textualConvent
       return storedTcIndex.get(syntaxTypeName) || null;
     }
 
-    // Fallback for a tree stored before TEXTUAL-CONVENTIONs were persisted:
-    // parse the stored MIBs once, and only when a lookup is actually needed.
-    if (!tcIndexRef.current || tcIndexRef.current.mibs !== mibs) {
-      tcIndexRef.current = buildTcIndex(mibs);
-    }
-
-    return tcIndexRef.current.byName.get(syntaxTypeName) || null;
-  }, [node?.syntax, ownSyntax, mibs, storedTcIndex]);
+    return fallbackTcIndex?.get(syntaxTypeName) || null;
+  }, [node?.syntax, ownSyntax, storedTcIndex, fallbackTcIndex]);
 
   // Resolve a notification's varbinds to nodes, so each one can be clicked
   // through to. A module can carry objects it imports, so some of them may not
   // be in the tree at all - those stay as plain text.
   const variableNodes = useMemo((): Map<string, MibNode> => {
-    const found = new Map<string, MibNode>();
-    if (!node?.variables || node.variables.length === 0) return found;
-
-    if (!nodeNameIndexRef.current || nodeNameIndexRef.current.tree !== tree) {
-      nodeNameIndexRef.current = buildNodeNameIndex(tree);
-    }
-
-    const { byName } = nodeNameIndexRef.current;
-    for (const variable of node.variables) {
-      const target = byName.get(variable);
-      if (target) found.set(variable, target);
-    }
-    return found;
+    if (!node?.variables || node.variables.length === 0) return new Map();
+    return findNodesByNames(tree, node.variables);
   }, [node?.variables, tree]);
 
   const copyToClipboard = useCallback(async (text: string, fieldName: string) => {

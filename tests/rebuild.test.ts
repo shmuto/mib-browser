@@ -186,4 +186,64 @@ END`;
       ]);
     }
   });
+
+  test('re-parses when content changes for the same id and drops cache on clearParseCache', async () => {
+    const { clearParseCache } = await import('../src/lib/rebuild');
+    const v1 = `RB-FP-MIB DEFINITIONS ::= BEGIN
+IMPORTS OBJECT-TYPE, enterprises FROM SNMPv2-SMI;
+rbFpRoot OBJECT IDENTIFIER ::= { enterprises 7780 }
+rbFpOne OBJECT-TYPE
+    SYNTAX INTEGER
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "version one"
+    ::= { rbFpRoot 1 }
+END`;
+    const v2 = `RB-FP-MIB DEFINITIONS ::= BEGIN
+IMPORTS OBJECT-TYPE, enterprises FROM SNMPv2-SMI;
+rbFpRoot OBJECT IDENTIFIER ::= { enterprises 7780 }
+rbFpOne OBJECT-TYPE
+    SYNTAX INTEGER
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "version two"
+    ::= { rbFpRoot 1 }
+rbFpTwo OBJECT-TYPE
+    SYNTAX INTEGER
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "added leaf"
+    ::= { rbFpRoot 2 }
+END`;
+
+    const r1 = await runRebuild({
+      mibs: [{ id: 'fp-1', fileName: 'rb-fp.txt', mibName: 'RB-FP-MIB', content: v1 }],
+    });
+    expect(r1.files.find(f => f.id === 'fp-1')?.nodeCount).toBe(2);
+
+    const r2 = await runRebuild({
+      mibs: [{ id: 'fp-1', fileName: 'rb-fp.txt', mibName: 'RB-FP-MIB', content: v2 }],
+    });
+    expect(r2.files.find(f => f.id === 'fp-1')?.nodeCount).toBe(3);
+
+    clearParseCache();
+    const r3 = await runRebuild({
+      mibs: [{ id: 'fp-1', fileName: 'rb-fp.txt', mibName: 'RB-FP-MIB' }],
+    });
+    expect(r3.missingContentIds).toEqual(['fp-1']);
+  });
+
+  test('invokes custom persistTree hook when provided', async () => {
+    let customPersisted = false;
+    await runRebuild(
+      { mibs: [{ id: 'persist-1', fileName: 'rb-base.txt', mibName: 'RB-BASE-MIB', content: BASE }] },
+      undefined,
+      {
+        persistTree: async () => {
+          customPersisted = true;
+        },
+      }
+    );
+    expect(customPersisted).toBe(true);
+  });
 });
