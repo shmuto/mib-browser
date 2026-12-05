@@ -32,6 +32,7 @@ import {
 import { generateId } from '../lib/storage';
 import { validateMibContent } from '../lib/mib-parser';
 import { requestRebuild, invalidateCachedMibs, clearRebuildCache } from '../lib/rebuild-client';
+import { beginDescriptionTree } from '../lib/description-store';
 import type { RebuildFileResult, RebuildResult } from '../lib/rebuild';
 
 interface UseMibStorageOptions {
@@ -137,7 +138,9 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
       setMibs(loadedMibs);
 
       // Load merged tree
+      // Its descriptions stay in IndexedDB (see lib/description-store)
       const { tree, textualConventions: storedTcs, byteSize: treeByteSize } = await loadMergedTree();
+      beginDescriptionTree(null);
       setMergedTree(tree);
       setTextualConventions(storedTcs);
 

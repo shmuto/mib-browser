@@ -7,7 +7,12 @@ export interface MibNode {
   syntax: string;           // e.g., "DisplayString", "INTEGER"
   access: string;           // e.g., "read-only", "read-write"
   status: string;           // e.g., "current", "deprecated"
-  description: string;      // Description text
+  description: string;      // Description text ('' on the main thread when held in IndexedDB; see descriptionIndex)
+  /**
+   * Set on trees unpacked on the main thread: the description is not held in
+   * memory but in IndexedDB, under this index (see lib/description-store).
+   */
+  descriptionIndex?: number;
   children: MibNode[];      // Child nodes
   isExpanded?: boolean;     // For tree display: expansion state
   mibName?: string;         // MIB module name (e.g., "IF-MIB")

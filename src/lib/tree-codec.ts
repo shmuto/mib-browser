@@ -16,12 +16,25 @@ import { estimateValueByteSize } from './storage';
 
 export const MERGED_TREE_RECORD_KEY = 'merged-tree';
 
+/**
+ * Descriptions are the largest part of a tree (about half of its memory on
+ * the main thread), and only one of them is on screen at a time. So IndexedDB
+ * keeps them apart from the tree, in records of this many, and the main thread
+ * reads them on demand instead of holding them all (see lib/description-store).
+ */
+export const DESCRIPTION_CHUNK_SIZE = 1024;
+
 export interface PackedMibTree {
-  version: 1;
+  /**
+   * 1: `descriptions` holds every node's description. This is what the worker
+   *    sends, and what was persisted before descriptions were stored apart.
+   * 2: the descriptions are stored in separate records; `descriptions` is absent.
+   */
+  version: 1 | 2;
   strTable: string[];
   oids: string[];
   names: string[];
-  descriptions: string[];
+  descriptions?: string[];
   parentIdx: Int32Array;
   typeId: Uint32Array;
   syntaxId: Uint32Array;
@@ -120,7 +133,15 @@ export function packTree(roots: MibNode[]): PackedMibTree {
 // Shared immutable empty array for leaf nodes (~95%+ of a MIB tree)
 const EMPTY_CHILDREN: MibNode[] = Object.freeze([]) as unknown as MibNode[];
 
-export function unpackTree(packed: PackedMibTree): MibNode[] {
+export interface UnpackOptions {
+  /**
+   * Leave descriptions out of the nodes and point each node at its index in
+   * the description store instead. Implied for a version 2 tree.
+   */
+  lazyDescriptions?: boolean;
+}
+
+export function unpackTree(packed: PackedMibTree, options: UnpackOptions = {}): MibNode[] {
   const {
     strTable,
     oids,
@@ -136,6 +157,7 @@ export function unpackTree(packed: PackedMibTree): MibNode[] {
     variables,
   } = packed;
 
+  const lazy = options.lazyDescriptions || descriptions === undefined;
   const count = names.length;
   const nodes = new Array<MibNode>(count);
   const roots: MibNode[] = [];
@@ -152,10 +174,15 @@ export function unpackTree(packed: PackedMibTree): MibNode[] {
       syntax: strTable[syntaxId[i]],
       access: strTable[accessId[i]],
       status: strTable[statusId[i]],
-      description: descriptions[i],
+      description: lazy ? '' : descriptions![i],
+      // Every property is set here, even when undefined, so that all nodes
+      // share one object shape with every field stored in the object itself.
+      // A property added later goes to a separate property array per node.
+      descriptionIndex: lazy ? i : undefined,
       children: EMPTY_CHILDREN,
       mibName: mibId ? strTable[mibId] : undefined,
       fileName: fileId ? strTable[fileId] : undefined,
+      variables: undefined,
     };
     nodes[i] = node;
     if (pIdx === -1) {
@@ -199,6 +226,22 @@ export function clonePackedTreeForTransfer(packed: PackedMibTree): PackedMibTree
     fileNameId: new Uint32Array(packed.fileNameId),
     variables: packed.variables,
   };
+}
+
+/**
+ * Split a packed tree into the part kept in the tree record and its
+ * descriptions, cut into chunks of DESCRIPTION_CHUNK_SIZE for storage.
+ */
+export function splitDescriptions(packed: PackedMibTree): {
+  packed: PackedMibTree;
+  chunks: string[][];
+} {
+  const { descriptions = [], ...rest } = packed;
+  const chunks: string[][] = [];
+  for (let i = 0; i < descriptions.length; i += DESCRIPTION_CHUNK_SIZE) {
+    chunks.push(descriptions.slice(i, i + DESCRIPTION_CHUNK_SIZE));
+  }
+  return { packed: { ...rest, version: 2 }, chunks };
 }
 
 export function getPackedTreeTransferables(packed: PackedMibTree): Transferable[] {

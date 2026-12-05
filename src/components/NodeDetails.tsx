@@ -5,6 +5,30 @@ import type { MibNode, StoredMibMetadata, TextualConvention } from '../types/mib
 import OidBreadcrumb from './OidBreadcrumb';
 import { parseMibModule, parseSyntaxValues } from '../lib/mib-parser';
 import { getMibContents } from '../lib/indexeddb';
+import { getNodeDescription, hasLazyDescription } from '../lib/description-store';
+
+// The node's description. Trees on the main thread keep descriptions in
+// IndexedDB, so this reads it when the node is selected.
+function useNodeDescription(node: MibNode | null): string {
+  const [loaded, setLoaded] = useState<{ node: MibNode; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!node || !hasLazyDescription(node)) return;
+    let cancelled = false;
+    getNodeDescription(node)
+      .then(text => {
+        if (!cancelled) setLoaded({ node, text });
+      })
+      .catch(error => console.error('Failed to read description:', error));
+    return () => {
+      cancelled = true;
+    };
+  }, [node]);
+
+  if (!node) return '';
+  if (!hasLazyDescription(node)) return node.description;
+  return loaded?.node === node ? loaded.text : '';
+}
 
 // Single-pass DFS lookup for a notification's varbind names.
 // Stops as soon as every requested variable is found, avoiding retaining a
@@ -64,6 +88,7 @@ interface NodeDetailsProps {
 
 function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree, textualConventions }: NodeDetailsProps) {
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const description = useNodeDescription(node);
   // Fallback TC index populated lazily only for legacy trees saved before TCs were persisted
   const [fallbackTcIndex, setFallbackTcIndex] = useState<Map<string, TextualConvention> | null>(null);
 
@@ -201,7 +226,7 @@ function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree, textualConvent
       node.access ? `Access: ${node.access}` : '',
       node.status ? `Status: ${node.status}` : '',
       node.variables?.length ? `Variables: ${node.variables.join(', ')}` : '',
-      node.description ? `Description: ${node.description}` : '',
+      description ? `Description: ${description}` : '',
     ].filter(Boolean).join('\n');
 
     copyToClipboard(details, 'all');
@@ -326,11 +351,11 @@ function NodeDetails({ node, onSelectNode, mibs, onViewMib, tree, textualConvent
           </div>
         )}
 
-        {node.description && (
+        {description && (
           <div>
             <dt className="text-sm font-medium text-gray-600 mb-1">Description</dt>
             <dd className="text-sm text-gray-800 bg-gray-50 p-3 rounded-sm border border-gray-200 whitespace-pre-wrap">
-              {node.description}
+              {description}
             </dd>
           </div>
         )}
