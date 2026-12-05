@@ -117,6 +117,9 @@ export function packTree(roots: MibNode[]): PackedMibTree {
   };
 }
 
+// Shared immutable empty array for leaf nodes (~95%+ of a MIB tree)
+const EMPTY_CHILDREN: MibNode[] = Object.freeze([]) as unknown as MibNode[];
+
 export function unpackTree(packed: PackedMibTree): MibNode[] {
   const {
     strTable,
@@ -150,7 +153,7 @@ export function unpackTree(packed: PackedMibTree): MibNode[] {
       access: strTable[accessId[i]],
       status: strTable[statusId[i]],
       description: descriptions[i],
-      children: [],
+      children: EMPTY_CHILDREN,
       mibName: mibId ? strTable[mibId] : undefined,
       fileName: fileId ? strTable[fileId] : undefined,
     };
@@ -158,7 +161,12 @@ export function unpackTree(packed: PackedMibTree): MibNode[] {
     if (pIdx === -1) {
       roots.push(node);
     } else {
-      nodes[pIdx].children.push(node);
+      const parent = nodes[pIdx];
+      if (parent.children === EMPTY_CHILDREN) {
+        parent.children = [node];
+      } else {
+        parent.children.push(node);
+      }
     }
   }
 
@@ -168,6 +176,29 @@ export function unpackTree(packed: PackedMibTree): MibNode[] {
   }
 
   return roots;
+}
+
+/**
+ * Shallow-clone a PackedMibTree with fresh TypedArray copies so one copy's
+ * buffers can be transferred across the Worker boundary while the original
+ * stays intact for IndexedDB persistence — avoiding a second full `packTree`.
+ */
+export function clonePackedTreeForTransfer(packed: PackedMibTree): PackedMibTree {
+  return {
+    version: packed.version,
+    strTable: packed.strTable,
+    oids: packed.oids,
+    names: packed.names,
+    descriptions: packed.descriptions,
+    parentIdx: new Int32Array(packed.parentIdx),
+    typeId: new Uint32Array(packed.typeId),
+    syntaxId: new Uint32Array(packed.syntaxId),
+    accessId: new Uint32Array(packed.accessId),
+    statusId: new Uint32Array(packed.statusId),
+    mibNameId: new Uint32Array(packed.mibNameId),
+    fileNameId: new Uint32Array(packed.fileNameId),
+    variables: packed.variables,
+  };
 }
 
 export function getPackedTreeTransferables(packed: PackedMibTree): Transferable[] {

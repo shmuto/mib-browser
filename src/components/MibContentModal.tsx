@@ -1,13 +1,49 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
-import type { StoredMibData } from '../types/mib';
+import type { StoredMibMetadata } from '../types/mib';
+import { getMibContent } from '../lib/indexeddb';
 
 interface MibContentModalProps {
-  mib: StoredMibData | null;
+  mib: StoredMibMetadata | null;
   onClose: () => void;
 }
 
 export default function MibContentModal({ mib, onClose }: MibContentModalProps) {
+  const [content, setContent] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  // Load raw MIB text on demand and release it when the modal closes
+  useEffect(() => {
+    if (!mib) {
+      setContent(null);
+      setLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setLoading(true);
+    setContent(null);
+
+    getMibContent(mib.id)
+      .then(text => {
+        if (!cancelled) {
+          setContent(text ?? '');
+          setLoading(false);
+        }
+      })
+      .catch(error => {
+        console.error('Failed to load MIB content:', error);
+        if (!cancelled) {
+          setContent('');
+          setLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [mib]);
+
   // Close on ESC key
   useEffect(() => {
     if (!mib) return;
@@ -56,9 +92,13 @@ export default function MibContentModal({ mib, onClose }: MibContentModalProps) 
 
         {/* Content */}
         <div className="flex-1 overflow-auto p-4">
-          <pre className="text-xs font-mono bg-gray-50 p-4 rounded-sm border border-gray-200 whitespace-pre-wrap wrap-break-word">
-            {mib.content}
-          </pre>
+          {loading ? (
+            <p className="text-sm text-gray-400">Loading content...</p>
+          ) : (
+            <pre className="text-xs font-mono bg-gray-50 p-4 rounded-sm border border-gray-200 whitespace-pre-wrap wrap-break-word">
+              {content}
+            </pre>
+          )}
         </div>
 
         {/* Footer */}

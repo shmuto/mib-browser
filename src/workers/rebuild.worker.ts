@@ -10,7 +10,13 @@
 
 import { runRebuild } from '../lib/rebuild';
 import type { RebuildInput, RebuildResult } from '../lib/rebuild';
-import { packTree, getPackedTreeTransferables, estimateMergedTreeSize } from '../lib/tree-codec';
+import { savePackedMergedTree } from '../lib/indexeddb';
+import {
+  packTree,
+  clonePackedTreeForTransfer,
+  getPackedTreeTransferables,
+  estimateMergedTreeSize,
+} from '../lib/tree-codec';
 import type { PackedMibTree } from '../lib/tree-codec';
 
 export interface RebuildRequest {
@@ -27,21 +33,44 @@ const ctx = self as unknown as DedicatedWorkerGlobalScope;
 
 ctx.onmessage = async (event: MessageEvent<RebuildRequest>) => {
   const { requestId, input } = event.data;
+  let packedForPersist: PackedMibTree | null = null;
 
   try {
-    await runRebuild(input, result => {
-      const { tree, ...rest } = result;
-      const packedTree = packTree(tree);
-      const treeByteSize = rest.ok
-        ? estimateMergedTreeSize(packedTree, rest.textualConventions)
-        : 0;
-      ctx.postMessage(
-        { type: 'result', requestId, ...rest, packedTree, treeByteSize } satisfies RebuildResponse,
-        getPackedTreeTransferables(packedTree)
-      );
-    });
+    await runRebuild(
+      input,
+      result => {
+        const { tree, ...rest } = result;
+        const packed = packTree(tree);
+        const treeByteSize = rest.ok
+          ? estimateMergedTreeSize(packed, rest.textualConventions)
+          : 0;
+        // Only successful builds persist the tree; keep `packed` intact for
+        // IndexedDB and transfer a lightweight buffer-cloned copy to the UI.
+        if (rest.ok) {
+          packedForPersist = packed;
+          const packedForPost = clonePackedTreeForTransfer(packed);
+          ctx.postMessage(
+            { type: 'result', requestId, ...rest, packedTree: packedForPost, treeByteSize } satisfies RebuildResponse,
+            getPackedTreeTransferables(packedForPost)
+          );
+        } else {
+          ctx.postMessage(
+            { type: 'result', requestId, ...rest, packedTree: packed, treeByteSize } satisfies RebuildResponse,
+            getPackedTreeTransferables(packed)
+          );
+        }
+      },
+      {
+        persistTree: async (tree, textualConventions) => {
+          const packed = packedForPersist ?? packTree(tree);
+          packedForPersist = null;
+          return savePackedMergedTree(packed, textualConventions);
+        },
+      }
+    );
     ctx.postMessage({ type: 'persisted', requestId } satisfies RebuildResponse);
   } catch (error) {
+    packedForPersist = null;
     ctx.postMessage({
       type: 'error',
       requestId,

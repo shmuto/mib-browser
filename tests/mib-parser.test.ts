@@ -453,6 +453,12 @@ END`,
     filterTreeByQuery(tree, 'alpha');
     expect(countTreeNodes(tree)).toBe(before);
   });
+
+  test('reuses matching leaf nodes via structural sharing instead of cloning them', () => {
+    const originalAlpha = flattenTree(tree).find(n => n.name === 'alpha')!;
+    const filteredAlpha = flattenTree(filterTreeByQuery(tree, 'alpha')).find(n => n.name === 'alpha')!;
+    expect(filteredAlpha).toBe(originalAlpha);
+  });
 });
 
 describe('countTreeNodes', () => {

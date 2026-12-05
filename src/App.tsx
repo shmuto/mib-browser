@@ -1,7 +1,8 @@
 import { useState, useCallback, useMemo, useEffect, useDeferredValue } from 'react';
-import type { MibNode, StoredMibData } from './types/mib';
+import type { MibNode, StoredMibMetadata } from './types/mib';
 import { useMibStorage } from './hooks/useMibStorage';
 import { filterTreeByQuery, filterTreeToNotifications, isNotificationNode, countTreeNodes, findNodeByOid } from './lib/mib-parser';
+import { getMibContent } from './lib/indexeddb';
 import { getOidPath } from './lib/oid-utils';
 import { sanitizeFileName, readSetting, writeSetting } from './lib/storage';
 import toast, { Toaster } from 'react-hot-toast';
@@ -48,7 +49,7 @@ export default function App() {
   const [selectedNode, setSelectedNode] = useState<MibNode | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedOids, setExpandedOids] = useState<Set<string>>(new Set());
-  const [viewingMib, setViewingMib] = useState<StoredMibData | null>(null);
+  const [viewingMib, setViewingMib] = useState<StoredMibMetadata | null>(null);
   const [showLicenses, setShowLicenses] = useState(false);
 
   // Load compact mode from localStorage (default: true)
@@ -123,27 +124,34 @@ export default function App() {
     }
   }, [removeMib, mibs]);
 
-  const handleBulkDownload = useCallback((selectedMibs: StoredMibData[]) => {
-    selectedMibs.forEach(mib => {
-      // Create a blob from the MIB file content
-      const blob = new Blob([mib.content], { type: 'text/plain' });
-      const url = URL.createObjectURL(blob);
+  const handleBulkDownload = useCallback(async (selectedMibs: StoredMibMetadata[]) => {
+    for (const mib of selectedMibs) {
+      try {
+        const content = await getMibContent(mib.id);
+        if (content === null) continue;
 
-      // Create a temporary link and trigger download
-      // Security: Sanitize filename to prevent path traversal attacks
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = sanitizeFileName(mib.fileName);
-      document.body.appendChild(link);
-      link.click();
+        // Create a blob from the MIB file content
+        const blob = new Blob([content], { type: 'text/plain' });
+        const url = URL.createObjectURL(blob);
 
-      document.body.removeChild(link);
+        // Create a temporary link and trigger download
+        // Security: Sanitize filename to prevent path traversal attacks
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = sanitizeFileName(mib.fileName);
+        document.body.appendChild(link);
+        link.click();
 
-      // Revoking straight away can cancel a download the browser has not
-      // started reading yet, which is how a multi-file download ends up
-      // saving only some of the files
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    });
+        document.body.removeChild(link);
+
+        // Revoking straight away can cancel a download the browser has not
+        // started reading yet, which is how a multi-file download ends up
+        // saving only some of the files
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      } catch (error) {
+        console.error('Failed to download MIB:', mib.fileName, error);
+      }
+    }
   }, []);
 
   const handleUpload = useCallback(async (file: File, forceUpload = false, skipReload = false) => {
@@ -253,6 +261,9 @@ export default function App() {
       // null when the node is gone: its file was deleted, or it moved
       return findNodeByOid(mergedTree, prev.oid, prev.name);
     });
+    if (mergedTree.length === 0) {
+      setExpandedOids(prev => (prev.size === 0 ? prev : new Set()));
+    }
   }, [mergedTree]);
 
   // Clicked nodes may come from the search-filtered tree, whose nodes are

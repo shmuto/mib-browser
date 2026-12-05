@@ -1,7 +1,7 @@
 import { describe, test, expect } from 'bun:test';
 import { readFileSync, readdirSync } from 'fs';
 import { join } from 'path';
-import { packTree, unpackTree, getPackedTreeTransferables } from '../src/lib/tree-codec';
+import { packTree, unpackTree, clonePackedTreeForTransfer, getPackedTreeTransferables } from '../src/lib/tree-codec';
 import { parseMibModule } from '../src/lib/mib-parser';
 import { MibTreeBuilder } from '../src/lib/mib-tree-builder';
 import type { MibNode } from '../src/types/mib';
@@ -64,6 +64,8 @@ describe('packTree / unpackTree', () => {
     expect('variables' in restored[0].children[1]).toBe(false);
     expect(restored[0].children[1].mibName).toBe('TEST-MIB');
     expect(restored[1].mibName).toBeUndefined();
+    // Leaf nodes share a single empty children array instead of allocating one per leaf
+    expect(restored[0].children[1].children).toBe(restored[1].children);
   });
 
   test('preserves child order', () => {
@@ -79,6 +81,19 @@ describe('packTree / unpackTree', () => {
     // The source buffers are detached after a transfer
     expect(packed.parentIdx.byteLength).toBe(0);
     expect(unpackTree(cloned)).toEqual(tree);
+  });
+
+  test('clonePackedTreeForTransfer keeps original intact after transferring the clone', () => {
+    const tree = [node('1', 'iso', null, { children: [node('1.3', 'org', '1', { mibName: 'X' })] })];
+    const original = packTree(tree);
+    const forTransfer = clonePackedTreeForTransfer(original);
+    const received = structuredClone(forTransfer, { transfer: getPackedTreeTransferables(forTransfer) });
+
+    // Transfer detached the clone's buffers, leaving the original ready for persistence
+    expect(forTransfer.parentIdx.byteLength).toBe(0);
+    expect(original.parentIdx.byteLength).toBeGreaterThan(0);
+    expect(unpackTree(original)).toEqual(tree);
+    expect(unpackTree(received)).toEqual(tree);
   });
 
   test('round-trips the tree built from the test fixtures', () => {
