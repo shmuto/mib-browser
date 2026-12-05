@@ -1,12 +1,26 @@
-import type { StoredMibData, StoredMibMeta, MibNode, TextualConvention } from '../types/mib';
+import type { StoredMibData, StoredMibMetadata, MibNode, TextualConvention } from '../types/mib';
 import { MERGED_TREE_RECORD_KEY, packTree, unpackTree, splitDescriptions } from './tree-codec';
 import type { PackedMibTree } from './tree-codec';
 import { estimateValueByteSize } from './storage';
 
 const DB_NAME = 'mib-browser-db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_NAME = 'mibs';
+const CONTENT_STORE_NAME = 'mibContents';
 const TREE_STORE_NAME = 'mergedTree';
+
+interface StoredMibContentRecord {
+  id: string;
+  content: string;
+}
+
+type StoredMibRawRecord = StoredMibMetadata & { content?: string };
+
+function toMetadata(record: StoredMibRawRecord): StoredMibMetadata {
+  if (!('content' in record)) return record;
+  const { content: _content, ...metadata } = record;
+  return metadata;
+}
 
 // Cached connection.
 // Opening a new connection for every operation is expensive: a tree rebuild
@@ -39,9 +53,11 @@ function openDB(): Promise<IDBDatabase> {
     };
 
     request.onupgradeneeded = (event) => {
-      const db = (event.target as IDBOpenDBRequest).result;
+      const req = event.target as IDBOpenDBRequest;
+      const db = req.result;
+      const transaction = req.transaction!;
 
-      // Create MIBs store if it doesn't exist
+      // Create MIBs metadata store if it doesn't exist
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         const objectStore = db.createObjectStore(STORE_NAME, { keyPath: 'id' });
         objectStore.createIndex('fileName', 'fileName', { unique: false });
@@ -51,6 +67,28 @@ function openDB(): Promise<IDBDatabase> {
       // Create merged tree store (single entry)
       if (!db.objectStoreNames.contains(TREE_STORE_NAME)) {
         db.createObjectStore(TREE_STORE_NAME, { keyPath: 'id' });
+      }
+
+      // Create dedicated store for raw MIB file text so reading metadata does
+      // not load megabytes of source text into main-thread memory.
+      if (!db.objectStoreNames.contains(CONTENT_STORE_NAME)) {
+        const contentStore = db.createObjectStore(CONTENT_STORE_NAME, { keyPath: 'id' });
+
+        // Migrate existing v1/v2 records that stored `content` inline in `mibs`
+        if (event.oldVersion > 0 && event.oldVersion < 3) {
+          const mibStore = transaction.objectStore(STORE_NAME);
+          const cursorReq = mibStore.openCursor();
+          cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (!cursor) return;
+            const record = cursor.value as StoredMibRawRecord;
+            if (typeof record.content === 'string') {
+              contentStore.put({ id: record.id, content: record.content } satisfies StoredMibContentRecord);
+              cursor.update(toMetadata(record));
+            }
+            cursor.continue();
+          };
+        }
       }
     };
   }).catch(error => {
@@ -69,85 +107,110 @@ function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
-// Get all MIBs
-export async function getAllMibs(): Promise<StoredMibData[]> {
+// Get metadata for all stored MIBs without loading raw file text into memory
+export async function getAllMibMetadata(): Promise<StoredMibMetadata[]> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(STORE_NAME, 'readonly');
     const store = transaction.objectStore(STORE_NAME);
     const request = store.getAll();
 
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
-
-/** Strip a record down to what the UI keeps in memory */
-export function toMibMeta(mib: StoredMibData): StoredMibMeta {
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const { content: _content, ...meta } = mib;
-  return meta;
-}
-
-// Get every MIB without its content.
-// Walks a cursor rather than calling getAll(), so only one file's content is
-// alive at a time instead of every file's at once.
-export async function getAllMibMetas(): Promise<StoredMibMeta[]> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const metas: StoredMibMeta[] = [];
-    const transaction = db.transaction(STORE_NAME, 'readonly');
-    const request = transaction.objectStore(STORE_NAME).openCursor();
-
     request.onsuccess = () => {
-      const cursor = request.result;
-      if (!cursor) {
-        resolve(metas);
-        return;
-      }
-      metas.push(toMibMeta(cursor.value as StoredMibData));
-      cursor.continue();
+      const records = request.result as StoredMibRawRecord[];
+      resolve(records.map(toMetadata));
     };
     request.onerror = () => reject(request.error);
   });
 }
 
-// Read full records (content included) for the given ids, in one transaction
-export async function getMibsByIds(ids: string[]): Promise<StoredMibData[]> {
-  if (ids.length === 0) return [];
+// Load raw text for a single MIB on demand (e.g. for the source viewer modal or download)
+export async function getMibContent(id: string): Promise<string | null> {
   const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const found: Array<StoredMibData | undefined> = new Array(ids.length);
-    const transaction = db.transaction(STORE_NAME, 'readonly');
-    const store = transaction.objectStore(STORE_NAME);
+  const transaction = db.transaction(CONTENT_STORE_NAME, 'readonly');
+  const record = await requestToPromise<StoredMibContentRecord | undefined>(
+    transaction.objectStore(CONTENT_STORE_NAME).get(id)
+  );
+  return record ? record.content : null;
+}
 
-    transaction.oncomplete = () => resolve(found.filter((m): m is StoredMibData => !!m));
+// Batch-load raw text for a subset of MIBs in one readonly transaction
+// (used to fetch only files the rebuild worker does not already cache).
+export async function getMibContents(ids: string[]): Promise<Map<string, string>> {
+  const results = new Map<string, string>();
+  if (ids.length === 0) return results;
+
+  const uniqueIds = Array.from(new Set(ids));
+  const db = await openDB();
+
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(CONTENT_STORE_NAME, 'readonly');
+    const store = transaction.objectStore(CONTENT_STORE_NAME);
+
+    transaction.oncomplete = () => resolve(results);
     transaction.onerror = () => reject(transaction.error);
     transaction.onabort = () => reject(transaction.error);
 
-    ids.forEach((id, i) => {
+    for (const id of uniqueIds) {
       const request = store.get(id);
       request.onsuccess = () => {
-        found[i] = request.result;
+        const record = request.result as StoredMibContentRecord | undefined;
+        if (record && typeof record.content === 'string') {
+          results.set(id, record.content);
+        }
       };
-    });
+    }
   });
 }
 
-// Get a single MIB by file name (uses the fileName index)
-// Avoids loading every stored MIB just to look one up.
-export async function getMibByFileName(fileName: string): Promise<StoredMibData | null> {
+// Get all MIBs including raw content (joins metadata and content stores)
+export async function getAllMibs(): Promise<StoredMibData[]> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction([STORE_NAME, CONTENT_STORE_NAME], 'readonly');
+    const metaReq = transaction.objectStore(STORE_NAME).getAll();
+    const contentReq = transaction.objectStore(CONTENT_STORE_NAME).getAll();
+
+    let metas: StoredMibRawRecord[] = [];
+    let contents: StoredMibContentRecord[] = [];
+
+    metaReq.onsuccess = () => {
+      metas = metaReq.result as StoredMibRawRecord[];
+    };
+    contentReq.onsuccess = () => {
+      contents = contentReq.result as StoredMibContentRecord[];
+    };
+
+    transaction.oncomplete = () => {
+      const contentById = new Map<string, string>();
+      for (const entry of contents) {
+        contentById.set(entry.id, entry.content);
+      }
+      resolve(
+        metas.map(record => ({
+          ...toMetadata(record),
+          content: contentById.get(record.id) ?? record.content ?? '',
+        }))
+      );
+    };
+    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error);
+  });
+}
+
+// Get a single MIB's metadata by file name (uses the fileName index)
+// Avoids loading every stored MIB or its raw content just to look one up.
+export async function getMibByFileName(fileName: string): Promise<StoredMibMetadata | null> {
   const db = await openDB();
   const transaction = db.transaction(STORE_NAME, 'readonly');
   const index = transaction.objectStore(STORE_NAME).index('fileName');
-  const result = await requestToPromise(index.get(fileName));
-  return result || null;
+  const result = await requestToPromise<StoredMibRawRecord | undefined>(index.get(fileName));
+  return result ? toMetadata(result) : null;
 }
 
 // Look up multiple MIBs by file name in a single readonly transaction.
 // Much cheaper than awaiting getMibByFileName() per file during bulk uploads.
-export async function getMibsByFileNames(fileNames: string[]): Promise<Map<string, StoredMibData>> {
-  const results = new Map<string, StoredMibData>();
+export async function getMibsByFileNames(fileNames: string[]): Promise<Map<string, StoredMibMetadata>> {
+  const results = new Map<string, StoredMibMetadata>();
   if (fileNames.length === 0) return results;
 
   const uniqueNames = Array.from(new Set(fileNames));
@@ -165,7 +228,7 @@ export async function getMibsByFileNames(fileNames: string[]): Promise<Map<strin
       const request = index.get(fileName);
       request.onsuccess = () => {
         if (request.result) {
-          results.set(fileName, request.result);
+          results.set(fileName, toMetadata(request.result as StoredMibRawRecord));
         }
       };
     }
@@ -179,7 +242,7 @@ export async function countMibs(): Promise<number> {
   return requestToPromise(transaction.objectStore(STORE_NAME).count());
 }
 
-// Save or update a MIB.
+// Save or update a MIB (metadata + raw text in one atomic transaction).
 // Settles on the transaction, not on the request: a write only counts once the
 // transaction commits, and a commit can still fail (a full quota is the usual
 // way). Resolving on the request means reporting a successful upload for data
@@ -187,20 +250,46 @@ export async function countMibs(): Promise<number> {
 export async function saveMib(mib: StoredMibData): Promise<void> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const transaction = db.transaction(STORE_NAME, 'readwrite');
-    const store = transaction.objectStore(STORE_NAME);
+    const transaction = db.transaction([STORE_NAME, CONTENT_STORE_NAME], 'readwrite');
+    const metaStore = transaction.objectStore(STORE_NAME);
+    const contentStore = transaction.objectStore(CONTENT_STORE_NAME);
 
     transaction.oncomplete = () => resolve();
     transaction.onerror = () => reject(transaction.error);
     transaction.onabort = () => reject(transaction.error);
 
-    store.put(mib);
+    const { content, ...metadata } = mib;
+    metaStore.put(metadata);
+    contentStore.put({ id: mib.id, content } satisfies StoredMibContentRecord);
   });
 }
 
-// Save or update multiple MIBs in a single transaction
+// Save or update multiple MIBs (metadata + raw text) in a single transaction.
 // Much cheaper than awaiting saveMib() per file, which opens one transaction each.
 export async function saveMibs(mibs: StoredMibData[]): Promise<void> {
+  if (mibs.length === 0) return;
+
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction([STORE_NAME, CONTENT_STORE_NAME], 'readwrite');
+    const metaStore = transaction.objectStore(STORE_NAME);
+    const contentStore = transaction.objectStore(CONTENT_STORE_NAME);
+
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error);
+
+    for (const mib of mibs) {
+      const { content, ...metadata } = mib;
+      metaStore.put(metadata);
+      contentStore.put({ id: mib.id, content } satisfies StoredMibContentRecord);
+    }
+  });
+}
+
+// Update only metadata records (e.g. post-rebuild node counts, conflicts, errors)
+// without rewriting raw MIB text in `mibContents`.
+export async function saveMibMetadata(mibs: StoredMibMetadata[]): Promise<void> {
   if (mibs.length === 0) return;
 
   const db = await openDB();
@@ -212,22 +301,26 @@ export async function saveMibs(mibs: StoredMibData[]): Promise<void> {
     transaction.onerror = () => reject(transaction.error);
     transaction.onabort = () => reject(transaction.error);
 
-    mibs.forEach(mib => store.put(mib));
+    for (const mib of mibs) {
+      store.put(toMetadata(mib));
+    }
   });
 }
 
-// Delete a MIB by ID
+// Delete a MIB by ID (removes both metadata and raw content)
 export async function deleteMib(id: string): Promise<void> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const transaction = db.transaction(STORE_NAME, 'readwrite');
-    const store = transaction.objectStore(STORE_NAME);
+    const transaction = db.transaction([STORE_NAME, CONTENT_STORE_NAME], 'readwrite');
+    const metaStore = transaction.objectStore(STORE_NAME);
+    const contentStore = transaction.objectStore(CONTENT_STORE_NAME);
 
     transaction.oncomplete = () => resolve();
     transaction.onerror = () => reject(transaction.error);
     transaction.onabort = () => reject(transaction.error);
 
-    store.delete(id);
+    metaStore.delete(id);
+    contentStore.delete(id);
   });
 }
 
@@ -238,34 +331,39 @@ export async function deleteMibs(ids: string[]): Promise<void> {
 
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const transaction = db.transaction(STORE_NAME, 'readwrite');
-    const store = transaction.objectStore(STORE_NAME);
+    const transaction = db.transaction([STORE_NAME, CONTENT_STORE_NAME], 'readwrite');
+    const metaStore = transaction.objectStore(STORE_NAME);
+    const contentStore = transaction.objectStore(CONTENT_STORE_NAME);
 
     transaction.oncomplete = () => resolve();
     transaction.onerror = () => reject(transaction.error);
     transaction.onabort = () => reject(transaction.error);
 
-    ids.forEach(id => store.delete(id));
+    for (const id of ids) {
+      metaStore.delete(id);
+      contentStore.delete(id);
+    }
   });
 }
 
-// Clear all MIBs
+// Clear all MIBs and their raw contents
 export async function clearAllMibs(): Promise<void> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const transaction = db.transaction(STORE_NAME, 'readwrite');
-    const store = transaction.objectStore(STORE_NAME);
+    const transaction = db.transaction([STORE_NAME, CONTENT_STORE_NAME], 'readwrite');
+    const metaStore = transaction.objectStore(STORE_NAME);
+    const contentStore = transaction.objectStore(CONTENT_STORE_NAME);
 
     transaction.oncomplete = () => resolve();
     transaction.onerror = () => reject(transaction.error);
     transaction.onabort = () => reject(transaction.error);
 
-    store.clear();
+    metaStore.clear();
+    contentStore.clear();
   });
 }
 
-// The merged tree record's byte size, as recorded when it was written.
-// Records written before the size was stored are measured instead.
+// Read the raw mergedTree record and estimate its byte size without unpacking it
 async function getMergedTreeByteSize(): Promise<number> {
   if (typeof indexedDB === 'undefined') return 0;
 
@@ -283,26 +381,36 @@ async function getMergedTreeByteSize(): Promise<number> {
   });
 }
 
+// Estimate stored bytes across both `mibs` and `mibContents` without loading
+// raw MIB text from IndexedDB. When callers pass full `StoredMibData` records
+// (carrying `content`), `estimateValueByteSize` already accounts for the text;
+// when they pass metadata-only records, `mib.size` supplies the UTF-8 byte
+// length of the corresponding `mibContents` entry.
+function estimateMibsByteSize(mibs: ReadonlyArray<StoredMibMetadata & { content?: string }>): number {
+  let total = estimateValueByteSize(mibs);
+  for (const mib of mibs) {
+    if (mib.content === undefined) {
+      total += mib.size;
+    }
+  }
+  return total;
+}
+
 // Get storage size used by this app's IndexedDB database (`mib-browser-db`)
 //
-// Measures only the records persisted by this app (`mibs` and `mergedTree`)
-// instead of `navigator.storage.estimate().usage`, which aggregates every app
-// and storage backend (Cache API, Service Workers, other IndexedDB databases)
-// sharing the same origin (e.g. GitHub Pages or localhost).
+// Measures only the records persisted by this app (`mibs`, `mibContents`, and
+// `mergedTree`) instead of `navigator.storage.estimate().usage`, which
+// aggregates every app and storage backend sharing the same origin (e.g.
+// GitHub Pages or localhost).
 //
-// Pass already-loaded MIBs and the merged tree's byte size to avoid
+// Pass already-loaded MIB metadata and the merged tree's byte size to avoid
 // re-reading IndexedDB records.
 export async function getStorageInfo(
-  knownMibs?: StoredMibMeta[],
+  knownMibs?: ReadonlyArray<StoredMibMetadata & { content?: string }>,
   knownTreeByteSize?: number
 ): Promise<{ used: number; available: number; percentage: number }> {
-  const mibs = knownMibs ?? (await getAllMibMetas());
-  let mibsBytes = estimateValueByteSize(mibs);
-  for (const mib of mibs) {
-    // A record held without its content still stores it: count the content
-    // by its UTF-8 size, which is what `size` records
-    if (!('content' in mib)) mibsBytes += 'content'.length + mib.size;
-  }
+  const mibs = knownMibs ?? (await getAllMibMetadata());
+  const mibsBytes = estimateMibsByteSize(mibs);
   const treeBytes = knownTreeByteSize ?? (await getMergedTreeByteSize());
   const used = mibsBytes + treeBytes;
 
@@ -350,7 +458,7 @@ export async function migrateFromLocalStorage(): Promise<number> {
 // under array keys: [DESCRIPTION_KEY_PREFIX, chunkIndex]. Array keys sort after
 // every string key, so the whole set is one key range.
 const DESCRIPTION_KEY_PREFIX = 'merged-tree-descriptions';
-const DESCRIPTION_KEY_RANGE = (): IDBKeyRange =>
+const descriptionKeyRange = (): IDBKeyRange =>
   IDBKeyRange.bound([DESCRIPTION_KEY_PREFIX, 0], [DESCRIPTION_KEY_PREFIX, Infinity]);
 
 interface StoredDescriptionChunk {
@@ -367,12 +475,15 @@ interface StoredMergedTreeRecord {
   byteSize?: number;
 }
 
-// Write a packed tree: the tree record, and its descriptions as separate
-// chunks, replacing whatever tree was stored before. One transaction, so a
-// reader never sees a tree with another tree's descriptions.
-async function writePackedTree(
+// Save merged tree (single instance)
+// Persist an already-packed merged tree without re-running `packTree`.
+//
+// The descriptions are written as separate chunks, so loading the tree does
+// not load them (see lib/description-store). One transaction, so a reader
+// never sees a tree with another tree's descriptions.
+export async function savePackedMergedTree(
   packedTree: PackedMibTree,
-  textualConventions: TextualConvention[],
+  textualConventions: TextualConvention[] = [],
   knownByteSize?: number
 ): Promise<number> {
   const { packed, chunks } = splitDescriptions(packedTree);
@@ -397,7 +508,7 @@ async function writePackedTree(
     transaction.onerror = () => reject(transaction.error);
     transaction.onabort = () => reject(transaction.error);
 
-    store.delete(DESCRIPTION_KEY_RANGE());
+    store.delete(descriptionKeyRange());
     store.put(record);
     chunks.forEach((descriptions, i) => {
       const chunk: StoredDescriptionChunk = { id: [DESCRIPTION_KEY_PREFIX, i], descriptions };
@@ -406,7 +517,6 @@ async function writePackedTree(
   });
 }
 
-// Save merged tree (single instance)
 // The TEXTUAL-CONVENTIONs are stored alongside the tree because the rebuild has
 // already parsed every module and therefore has them in hand. Without this the
 // node details panel would have to re-parse every stored MIB to resolve a
@@ -415,7 +525,8 @@ export async function saveMergedTree(
   tree: MibNode[],
   textualConventions: TextualConvention[] = []
 ): Promise<number> {
-  return writePackedTree(packTree(tree), textualConventions);
+  const packedTree = packTree(tree);
+  return savePackedMergedTree(packedTree, textualConventions);
 }
 
 // Load merged tree.
@@ -447,10 +558,10 @@ export async function loadMergedTree(): Promise<{
     return { tree: result.tree || [], textualConventions: result.textualConventions, byteSize };
   }
 
-  if (result.packedTree.version === 1 && result.packedTree.descriptions) {
+  if (result.packedTree.descriptions) {
     // Move the descriptions out of the tree record. Awaited, so that a
-    // description read right after this sees the chunks.
-    await writePackedTree(result.packedTree, result.textualConventions ?? [], byteSize);
+    // description read right after this finds the chunks.
+    await savePackedMergedTree(result.packedTree, result.textualConventions ?? [], byteSize);
   }
 
   return {
@@ -484,7 +595,7 @@ export async function forEachDescriptionChunk(
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(TREE_STORE_NAME, 'readonly');
-    const request = transaction.objectStore(TREE_STORE_NAME).openCursor(DESCRIPTION_KEY_RANGE());
+    const request = transaction.objectStore(TREE_STORE_NAME).openCursor(descriptionKeyRange());
     request.onsuccess = () => {
       const cursor = request.result;
       if (!cursor) {
@@ -511,6 +622,6 @@ export async function clearMergedTree(): Promise<void> {
     transaction.onabort = () => reject(transaction.error);
 
     store.delete(MERGED_TREE_RECORD_KEY);
-    store.delete(DESCRIPTION_KEY_RANGE());
+    store.delete(descriptionKeyRange());
   });
 }

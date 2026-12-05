@@ -4,6 +4,7 @@ import { join } from 'path';
 import {
   packTree,
   unpackTree,
+  clonePackedTreeForTransfer,
   getPackedTreeTransferables,
   splitDescriptions,
   DESCRIPTION_CHUNK_SIZE,
@@ -70,6 +71,8 @@ describe('packTree / unpackTree', () => {
     expect(restored[0].children[1].variables).toBeUndefined();
     expect(restored[0].children[1].mibName).toBe('TEST-MIB');
     expect(restored[1].mibName).toBeUndefined();
+    // Leaf nodes share a single empty children array instead of allocating one per leaf
+    expect(restored[0].children[1].children).toBe(restored[1].children);
   });
 
   test('preserves child order', () => {
@@ -85,6 +88,19 @@ describe('packTree / unpackTree', () => {
     // The source buffers are detached after a transfer
     expect(packed.parentIdx.byteLength).toBe(0);
     expect(unpackTree(cloned)).toEqual(tree);
+  });
+
+  test('clonePackedTreeForTransfer keeps original intact after transferring the clone', () => {
+    const tree = [node('1', 'iso', null, { children: [node('1.3', 'org', '1', { mibName: 'X' })] })];
+    const original = packTree(tree);
+    const forTransfer = clonePackedTreeForTransfer(original);
+    const received = structuredClone(forTransfer, { transfer: getPackedTreeTransferables(forTransfer) });
+
+    // Transfer detached the clone's buffers, leaving the original ready for persistence
+    expect(forTransfer.parentIdx.byteLength).toBe(0);
+    expect(original.parentIdx.byteLength).toBeGreaterThan(0);
+    expect(unpackTree(original)).toEqual(tree);
+    expect(unpackTree(received)).toEqual(tree);
   });
 
   test('round-trips the tree built from the test fixtures', () => {

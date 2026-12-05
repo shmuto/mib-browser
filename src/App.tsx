@@ -1,9 +1,9 @@
 import { useState, useCallback, useMemo, useEffect, useDeferredValue } from 'react';
-import type { MibNode, StoredMibData, StoredMibMeta } from './types/mib';
+import type { MibNode, StoredMibMetadata } from './types/mib';
 import { useMibStorage } from './hooks/useMibStorage';
 import { filterTreeByQuery, filterTreeToNotifications, isNotificationNode, countTreeNodes, findNodeByOid, escapeRegExp } from './lib/mib-parser';
 import { findDescriptionMatches } from './lib/description-store';
-import { getMibsByIds } from './lib/indexeddb';
+import { getMibContent } from './lib/indexeddb';
 import { getOidPath } from './lib/oid-utils';
 import { sanitizeFileName, readSetting, writeSetting } from './lib/storage';
 import toast, { Toaster } from 'react-hot-toast';
@@ -50,7 +50,7 @@ export default function App() {
   const [selectedNode, setSelectedNode] = useState<MibNode | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedOids, setExpandedOids] = useState<Set<string>>(new Set());
-  const [viewingMib, setViewingMib] = useState<StoredMibData | null>(null);
+  const [viewingMib, setViewingMib] = useState<StoredMibMetadata | null>(null);
   const [showLicenses, setShowLicenses] = useState(false);
 
   // Load compact mode from localStorage (default: true)
@@ -156,46 +156,34 @@ export default function App() {
     }
   }, [removeMib, mibs]);
 
-  // File contents are not kept in memory; read them when they are asked for
-  const handleViewMib = useCallback(async (mib: StoredMibMeta) => {
-    try {
-      const [full] = await getMibsByIds([mib.id]);
-      if (full) setViewingMib(full);
-    } catch (error) {
-      console.error('Failed to read MIB content:', error);
-      toast.error(`✗ Failed to open ${mib.fileName}`);
+  const handleBulkDownload = useCallback(async (selectedMibs: StoredMibMetadata[]) => {
+    for (const mib of selectedMibs) {
+      try {
+        const content = await getMibContent(mib.id);
+        if (content === null) continue;
+
+        // Create a blob from the MIB file content
+        const blob = new Blob([content], { type: 'text/plain' });
+        const url = URL.createObjectURL(blob);
+
+        // Create a temporary link and trigger download
+        // Security: Sanitize filename to prevent path traversal attacks
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = sanitizeFileName(mib.fileName);
+        document.body.appendChild(link);
+        link.click();
+
+        document.body.removeChild(link);
+
+        // Revoking straight away can cancel a download the browser has not
+        // started reading yet, which is how a multi-file download ends up
+        // saving only some of the files
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      } catch (error) {
+        console.error('Failed to download MIB:', mib.fileName, error);
+      }
     }
-  }, []);
-
-  const handleBulkDownload = useCallback(async (selected: StoredMibMeta[]) => {
-    let selectedMibs: StoredMibData[];
-    try {
-      selectedMibs = await getMibsByIds(selected.map(mib => mib.id));
-    } catch (error) {
-      console.error('Failed to read MIB content:', error);
-      toast.error('✗ Failed to read the selected files');
-      return;
-    }
-    selectedMibs.forEach(mib => {
-      // Create a blob from the MIB file content
-      const blob = new Blob([mib.content], { type: 'text/plain' });
-      const url = URL.createObjectURL(blob);
-
-      // Create a temporary link and trigger download
-      // Security: Sanitize filename to prevent path traversal attacks
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = sanitizeFileName(mib.fileName);
-      document.body.appendChild(link);
-      link.click();
-
-      document.body.removeChild(link);
-
-      // Revoking straight away can cancel a download the browser has not
-      // started reading yet, which is how a multi-file download ends up
-      // saving only some of the files
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    });
   }, []);
 
   const handleUpload = useCallback(async (file: File, forceUpload = false, skipReload = false) => {
@@ -305,6 +293,9 @@ export default function App() {
       // null when the node is gone: its file was deleted, or it moved
       return findNodeByOid(mergedTree, prev.oid, prev.name);
     });
+    if (mergedTree.length === 0) {
+      setExpandedOids(prev => (prev.size === 0 ? prev : new Set()));
+    }
   }, [mergedTree]);
 
   // Clicked nodes may come from the search-filtered tree, whose nodes are
@@ -428,7 +419,7 @@ export default function App() {
               <div className="flex-1 overflow-y-auto">
                 <SavedMibsList
                   mibs={mibs}
-                  onSelect={handleViewMib}
+                  onSelect={setViewingMib}
                   onDelete={handleDeleteMib}
                   onBulkDelete={handleBulkDelete}
                   onBulkDownload={handleBulkDownload}
@@ -506,7 +497,7 @@ export default function App() {
                 node={selectedNode}
                 onSelectNode={handleSelectNode}
                 mibs={mibs}
-                onViewMib={handleViewMib}
+                onViewMib={setViewingMib}
                 tree={mergedTree}
                 textualConventions={textualConventions}
               />

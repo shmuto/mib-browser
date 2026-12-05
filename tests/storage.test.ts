@@ -193,4 +193,24 @@ describe('getStorageInfo', () => {
       }
     );
   });
+
+  test('includes stored file size when given metadata-only records without content', async () => {
+    const meta = {
+      id: 'meta-1',
+      fileName: 'meta-1.txt',
+      nodeCount: 10,
+      uploadedAt: 1,
+      lastAccessedAt: 1,
+      size: 4096,
+    };
+    const expectedUsed = estimateValueByteSize([meta]) + meta.size + 1000;
+
+    await withNavigator(
+      { storage: { estimate: async () => ({ usage: 9_000_000, quota: 100_000_000 }) } },
+      async () => {
+        const info = await getStorageInfo([meta], 1000);
+        expect(info.used).toBe(expectedUsed);
+      }
+    );
+  });
 });

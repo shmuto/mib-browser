@@ -20,17 +20,8 @@ export interface MibNode {
   variables?: string[];     // Objects carried by a notification (SMIv1 VARIABLES / SMIv2 OBJECTS)
 }
 
-// MIB data for storage
-export interface StoredMibData extends StoredMibMeta {
-  content: string;          // Original MIB file content
-}
-
-/**
- * A stored MIB without its file content. This is what the UI keeps in memory:
- * the content is the bulk of every record and is only needed to view or
- * download a file, so it is read from IndexedDB on demand.
- */
-export interface StoredMibMeta {
+// Metadata for a stored MIB (without the raw file text, which is loaded on demand)
+export interface StoredMibMetadata {
   id: string;               // Unique ID (UUID)
   fileName: string;         // File name
   nodeCount: number;        // Number of nodes contributed by this MIB
@@ -41,6 +32,11 @@ export interface StoredMibMeta {
   conflicts?: MibConflict[]; // Conflicts with other MIBs (if any)
   error?: string;           // Error message if tree building failed
   missingDependencies?: string[]; // List of missing MIB dependencies
+}
+
+// MIB data for storage (metadata + raw MIB file content)
+export interface StoredMibData extends StoredMibMetadata {
+  content: string;          // Original MIB file content
 }
 
 // Storage information

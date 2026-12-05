@@ -5,6 +5,58 @@
 
 import type { MibNode } from '../types/mib';
 
+// Shared immutable empty array for leaf nodes so filtering does not allocate a
+// fresh `[]` for every leaf in the tree.
+const EMPTY_CHILDREN: MibNode[] = Object.freeze([]) as unknown as MibNode[];
+
+// Reusable 2-slot tuple for detaching substrings from large source buffers.
+// V8 creates SlicedStrings for slices >= 13 chars (and JSC shares substrings
+// too), which pins the entire 50 KB–2 MB MIB source and its masked copy in
+// memory for as long as any extracted name, syntax, or description survives.
+// Joining a 2-element tuple allocates a single exact-length flat string with
+// no back-pointer to the parent buffer.
+const DETACH_PAIR: [string, string] = ['', ''];
+
+function detachString(s: string): string {
+  if (s.length < 2) return s;
+  DETACH_PAIR[0] = s[0];
+  DETACH_PAIR[1] = s.slice(1);
+  const result = DETACH_PAIR.join('');
+  DETACH_PAIR[0] = '';
+  DETACH_PAIR[1] = '';
+  return result;
+}
+
+/**
+ * Trim leading/trailing whitespace and collapse internal whitespace runs to a
+ * single space, returning a flat string detached from the source MIB text.
+ *
+ * `String.prototype.replace(/\s+/g, ' ')` builds deep V8 ConsString trees
+ * (retaining >130 MB on 62k descriptions); `split(/\s+/).join(' ')` allocates
+ * a single exact-length flat string directly and is ~2.5x faster.
+ */
+function collapseWhitespace(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const parts = trimmed.split(/\s+/);
+  if (parts.length === 1) return detachString(parts[0]);
+  return parts.join(' ');
+}
+
+type StringInterner = (value: string) => string;
+
+function createStringInterner(): StringInterner {
+  const table = new Map<string, string>();
+  return (value: string): string => {
+    if (!value) return '';
+    const existing = table.get(value);
+    if (existing !== undefined) return existing;
+    const detached = detachString(value);
+    table.set(detached, detached);
+    return detached;
+  };
+}
+
 /**
  * Extract the MIB module name from content that has already had comments removed.
  *
@@ -29,7 +81,7 @@ function extractMibNameFromCleaned(cleanedContent: string): string | null {
     /^[ \t]*([A-Z][A-Za-z0-9-]*)\s+DEFINITIONS(?:\s+(?:AUTOMATIC|IMPLICIT|EXPLICIT)\s+TAGS)?(?:\s+EXTENSIBILITY\s+IMPLIED)?\s*::=/m
   );
   if (definitionsMatch) {
-    return definitionsMatch[1];
+    return detachString(definitionsMatch[1]);
   }
   return null;
 }
@@ -84,7 +136,7 @@ export function validateMibContent(content: string): { isValid: boolean; mibName
  * @param content MIB file content
  * @returns Map of imported identifiers to their source MIB names
  */
-function extractImports(content: string): Map<string, string> {
+function extractImports(content: string, intern: StringInterner): Map<string, string> {
   const imports = new Map<string, string>();
 
   // Find IMPORTS block
@@ -102,7 +154,7 @@ function extractImports(content: string): Map<string, string> {
   let match;
 
   while ((match = fromPattern.exec(importsBlock)) !== null) {
-    const moduleName = match[1];
+    const moduleName = intern(match[1]);
     const endPos = match.index;
 
     // Get text from end of last FROM to current FROM
@@ -116,7 +168,7 @@ function extractImports(content: string): Map<string, string> {
 
     // Associate each identifier with source MIB name
     identifiers.forEach(identifier => {
-      imports.set(identifier, moduleName);
+      imports.set(detachString(identifier), moduleName);
     });
 
     // Update next search start position (after FROM module-name)
@@ -395,12 +447,17 @@ const HEADER_NAME_PREFIX = /^[ \t]*([A-Za-z][\w-]*)[ \t]+$/;
  * Extract OBJECT-TYPE definitions using the pre-masked text (where comments,
  * IMPORTS, MACRO bodies, and string literals are already blanked at matching
  * offsets) so we can jump straight to each header and its `::= { ... }`.
+ *
+ * Parses each block directly into `out` instead of retaining an intermediate
+ * array of `{ text, masked }` slices for the whole file.
  */
 function extractObjectTypes(
   content: string,
-  masked: string
-): Array<{ name: string; text: string; masked: string }> {
-  const objectTypes: Array<{ name: string; text: string; masked: string }> = [];
+  masked: string,
+  out: import('../types/mib').RawMibObject[],
+  intern: StringInterner,
+  fileName?: string
+): void {
   const keywordRe = /\bOBJECT-TYPE\b/gi;
   let match: RegExpExecArray | null;
 
@@ -434,16 +491,19 @@ function extractObjectTypes(
     if (closeBrace === -1) break;
 
     const end = closeBrace + 1;
-    objectTypes.push({
-      name: nameMatch[1],
-      text: content.slice(lineStart, end),
-      masked: masked.slice(lineStart, end),
-    });
+    const parsed = parseObjectTypeRaw(
+      detachString(nameMatch[1]),
+      content.slice(lineStart, end),
+      masked.slice(lineStart, end),
+      intern,
+      fileName
+    );
+    if (parsed) {
+      out.push(parsed);
+    }
 
     keywordRe.lastIndex = end;
   }
-
-  return objectTypes;
 }
 
 /**
@@ -507,7 +567,7 @@ function extractSyntaxClause(content: string): string {
     }
   }
 
-  return content.slice(start, end).trim().replace(/\s+/g, ' ');
+  return collapseWhitespace(content.slice(start, end));
 }
 
 /**
@@ -533,10 +593,10 @@ export function parseSyntaxValues(syntaxRaw: string): {
     const enumPattern = /([\w\-]+)\s*\(\s*(-?\d+)\s*\)/g;
     let enumItem;
     while ((enumItem = enumPattern.exec(enumMatch[2])) !== null) {
-      values.push({ name: enumItem[1], value: parseInt(enumItem[2], 10) });
+      values.push({ name: detachString(enumItem[1]), value: parseInt(enumItem[2], 10) });
     }
     if (values.length > 0) {
-      syntax = enumMatch[1].trim();
+      syntax = detachString(enumMatch[1].trim());
       enumValues = values;
     }
   }
@@ -545,7 +605,7 @@ export function parseSyntaxValues(syntaxRaw: string): {
   const rangeMatch = syntax.match(/\(\s*(?:SIZE\s*\()?\s*(\d+)\s*\.\.\s*(\d+)\s*\)?\s*\)/i);
   if (rangeMatch) {
     ranges = [{ min: parseInt(rangeMatch[1], 10), max: parseInt(rangeMatch[2], 10) }];
-    syntax = syntax.replace(/\s*\(.*\)\s*$/, '').trim();
+    syntax = detachString(syntax.replace(/\s*\(.*\)\s*$/, '').trim());
   }
 
   return { syntax, enumValues, ranges };
@@ -556,7 +616,8 @@ export function parseSyntaxValues(syntaxRaw: string): {
  */
 function extractTextualConventions(
   content: string,
-  masked: string
+  masked: string,
+  intern: StringInterner
 ): import('../types/mib').TextualConvention[] {
   const conventions: import('../types/mib').TextualConvention[] = [];
 
@@ -579,7 +640,7 @@ function extractTextualConventions(
 
   let match;
   while ((match = pattern.exec(masked)) !== null) {
-    const name = match[1];
+    const name = detachString(match[1]);
     const bodyStart = match.index + match[0].length - match[2].length;
     const bodyEnd = match.index + match[0].length;
     // Two views of the same body: the real text holds the DESCRIPTION and the
@@ -591,15 +652,15 @@ function extractTextualConventions(
 
     // Extract STATUS
     const statusMatch = maskedBody.match(/STATUS\s+([\w-]+)/i);
-    const status = statusMatch ? statusMatch[1].trim() : undefined;
+    const status = statusMatch ? intern(statusMatch[1].trim()) : undefined;
 
     // Extract DISPLAY-HINT
     const displayHintMatch = body.match(/DISPLAY-HINT\s+"([^"]+)"/i);
-    const displayHint = displayHintMatch ? displayHintMatch[1] : undefined;
+    const displayHint = displayHintMatch ? detachString(displayHintMatch[1]) : undefined;
 
     // Extract DESCRIPTION
     const descMatch = body.match(/DESCRIPTION\s+"([\s\S]*?)"/i);
-    const description = descMatch ? descMatch[1].trim().replace(/\s+/g, ' ') : undefined;
+    const description = descMatch ? collapseWhitespace(descMatch[1]) : undefined;
 
     // Extract SYNTAX with possible enum values or ranges. The clause itself is
     // never inside a string, so the masked copy carries it verbatim.
@@ -613,7 +674,7 @@ function extractTextualConventions(
       status,
       description,
       displayHint,
-      syntax,
+      syntax: intern(syntax),
       enumValues,
       ranges,
     });
@@ -636,30 +697,45 @@ export function escapeRegExp(text: string): string {
  * @returns Filtered tree
  */
 function filterTreeBy(tree: MibNode[], matches: (node: MibNode) => boolean): MibNode[] {
-  // Single bottom-up pass: each node is visited exactly once.
-  // Returns a copy of the node if it matches or has a matching descendant.
-  // The children array is only allocated once a child is actually kept.
+  // Single bottom-up pass with structural sharing: each node is visited once.
+  // Leaf nodes and subtrees whose children all survive unchanged are reused
+  // directly instead of allocating shallow clones, avoiding doubling tree
+  // memory during broad searches (e.g. a single-character query).
   function filterNode(node: MibNode): MibNode | null {
-    let filteredChildren: MibNode[] | null = null;
+    const children = node.children;
+    if (children.length === 0) {
+      return matches(node) ? node : null;
+    }
 
-    for (const child of node.children) {
+    let filteredChildren: MibNode[] | null = null;
+    let allSame = true;
+
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
       const filteredChild = filterNode(child);
       if (filteredChild) {
         if (!filteredChildren) filteredChildren = [];
         filteredChildren.push(filteredChild);
+        if (filteredChild !== child) allSame = false;
+      } else {
+        allSame = false;
       }
     }
 
-    if (!filteredChildren && !matches(node)) {
-      return null;
+    if (!filteredChildren) {
+      return matches(node) ? { ...node, children: EMPTY_CHILDREN } : null;
     }
 
-    return { ...node, children: filteredChildren ?? [] };
+    if (allSame) {
+      return node;
+    }
+
+    return { ...node, children: filteredChildren };
   }
 
   const result: MibNode[] = [];
-  for (const node of tree) {
-    const filtered = filterNode(node);
+  for (let i = 0; i < tree.length; i++) {
+    const filtered = filterNode(tree[i]);
     if (filtered) result.push(filtered);
   }
 
@@ -816,11 +892,12 @@ export function flattenTree(tree: MibNode[]): MibNode[] {
  * @returns ParsedModule
  */
 export function parseMibModule(content: string, fileName?: string): import('../types/mib').ParsedModule {
+  const intern = createStringInterner();
   const cleanedContent = removeComments(content);
-  const mibName = extractMibNameFromCleaned(cleanedContent) || 'UNKNOWN';
+  const mibName = intern(extractMibNameFromCleaned(cleanedContent) || 'UNKNOWN');
 
   // Extract IMPORTS before removing IMPORTS block
-  const imports = extractImports(cleanedContent);
+  const imports = extractImports(cleanedContent, intern);
 
   // Remove IMPORTS block to prevent parsing interference
   const cleanedWithoutImports = removeImportsClause(cleanedContent);
@@ -829,13 +906,10 @@ export function parseMibModule(content: string, fileName?: string): import('../t
   // the macro definitions and the contents of string literals blanked out
   const masked = maskStringLiterals(blankMacroDefinitions(cleanedWithoutImports));
 
-  // Extract OID assignments (OBJECT IDENTIFIER, MODULE-IDENTITY, OBJECT-IDENTITY, etc.)
-  const oidAssignments = extractOidAssignmentsRaw(cleanedWithoutImports, masked);
-
-  // Extract OBJECT-TYPE definitions using the pre-masked text
-  const objectTypes = extractObjectTypes(cleanedWithoutImports, masked);
-
   const objects: import('../types/mib').RawMibObject[] = [];
+
+  // Extract OID assignments (OBJECT IDENTIFIER, MODULE-IDENTITY, OBJECT-IDENTITY, etc.)
+  const oidAssignments = extractOidAssignmentsRaw(cleanedWithoutImports, masked, intern);
 
   // Add OID assignments (OBJECT IDENTIFIER, MODULE-IDENTITY, OBJECT-IDENTITY, NOTIFICATION-TYPE)
   for (let i = 0; i < oidAssignments.length; i++) {
@@ -852,24 +926,18 @@ export function parseMibModule(content: string, fileName?: string): import('../t
     });
   }
 
-  // Add OBJECT-TYPEs
-  for (let i = 0; i < objectTypes.length; i++) {
-    const block = objectTypes[i];
-    const parsed = parseObjectTypeRaw(block.name, block.text, block.masked, fileName);
-    if (parsed) {
-      objects.push(parsed);
-    }
-  }
+  // Extract and parse OBJECT-TYPE definitions directly into `objects`
+  extractObjectTypes(cleanedWithoutImports, masked, objects, intern, fileName);
 
   // Add SMIv1 TRAP-TYPEs
-  const traps = extractTrapTypes(cleanedWithoutImports, masked);
+  const traps = extractTrapTypes(cleanedWithoutImports, masked, intern);
   for (let i = 0; i < traps.length; i++) {
     traps[i].fileName = fileName;
     objects.push(traps[i]);
   }
 
   // Extract TEXTUAL-CONVENTIONs
-  const textualConventions = extractTextualConventions(cleanedWithoutImports, masked);
+  const textualConventions = extractTextualConventions(cleanedWithoutImports, masked, intern);
 
   return {
     moduleName: mibName,
@@ -1003,10 +1071,10 @@ function readPrecedingIdentifier(
         return null;
       }
     }
-    return { name: text.slice(start, end), start: linePos };
+    return { name: detachString(text.slice(start, end)), start: linePos };
   }
 
-  return { name: text.slice(start, end), start };
+  return { name: detachString(text.slice(start, end)), start };
 }
 
 /**
@@ -1053,7 +1121,8 @@ const OID_ASSIGN_RE = /::=\s*(\{[^}]+\})/;
  */
 function extractOidAssignmentsRaw(
   content: string,
-  masked: string
+  masked: string,
+  intern: StringInterner
 ): Array<{ name: string; parent: string; subids: number[]; description?: string; type?: string; status?: string; variables?: string[] }> {
   const assignments: Array<{ name: string; parent: string; subids: number[]; description?: string; type?: string; status?: string; variables?: string[] }> = [];
 
@@ -1076,7 +1145,7 @@ function extractOidAssignmentsRaw(
 
     assignments.push({
       name: ident.name,
-      parent: parsed.parent,
+      parent: intern(parsed.parent),
       subids: parsed.subids,
       type: 'OBJECT IDENTIFIER',
     });
@@ -1114,19 +1183,20 @@ function extractOidAssignmentsRaw(
 
       const fullMatch = content.slice(ident.start, found.end);
       const descMatch = DESCRIPTION_RE.exec(fullMatch);
-      const description = descMatch ? descMatch[1].trim().replace(/\s+/g, ' ') : '';
+      const description = descMatch ? collapseWhitespace(descMatch[1]) : '';
+      const parent = intern(parsed.parent);
 
       if (includeStatus) {
         const maskedMatch = masked.slice(ident.start, found.end);
         const statusMatch = STATUS_RE.exec(maskedMatch);
-        const status = statusMatch ? statusMatch[1].trim() : '';
+        const status = statusMatch ? intern(statusMatch[1].trim()) : '';
 
         if (includeObjects) {
           // The OBJECTS clause lists the varbinds the notification carries
           const variables = parseNameList(OBJECTS_RE.exec(maskedMatch)?.[1]);
           assignments.push({
             name: ident.name,
-            parent: parsed.parent,
+            parent,
             subids: parsed.subids,
             description,
             type,
@@ -1136,7 +1206,7 @@ function extractOidAssignmentsRaw(
         } else {
           assignments.push({
             name: ident.name,
-            parent: parsed.parent,
+            parent,
             subids: parsed.subids,
             description,
             type,
@@ -1146,7 +1216,7 @@ function extractOidAssignmentsRaw(
       } else {
         assignments.push({
           name: ident.name,
-          parent: parsed.parent,
+          parent,
           subids: parsed.subids,
           description,
           type,
@@ -1168,7 +1238,8 @@ function parseNameList(inner: string | undefined): string[] | undefined {
   const names = inner
     .split(',')
     .map(name => name.trim())
-    .filter(name => /^[\w\-]+$/.test(name));
+    .filter(name => /^[\w\-]+$/.test(name))
+    .map(detachString);
 
   return names.length > 0 ? names : undefined;
 }
@@ -1230,7 +1301,8 @@ function findTrapValue(
  */
 function extractTrapTypes(
   content: string,
-  masked: string
+  masked: string,
+  intern: StringInterner
 ): import('../types/mib').RawMibObject[] {
   const traps: import('../types/mib').RawMibObject[] = [];
 
@@ -1243,7 +1315,7 @@ function extractTrapTypes(
 
   let match;
   while ((match = header.exec(masked)) !== null) {
-    starts.push({ name: match[1], index: match.index });
+    starts.push({ name: detachString(match[1]), index: match.index });
   }
 
   // A DESCRIPTION explaining syntax can contain a `::=` of its own, so the
@@ -1276,12 +1348,12 @@ function extractTrapTypes(
 
     traps.push({
       name,
-      parentName: enterpriseMatch[1],
+      parentName: intern(enterpriseMatch[1]),
       subid: [0, assignment.value],
       type: 'TRAP-TYPE',
-      description: descMatch ? descMatch[1].trim().replace(/\s+/g, ' ') : '',
+      description: descMatch ? collapseWhitespace(descMatch[1]) : '',
       // STATUS is not part of the RFC 1215 macro, but vendor MIBs add it
-      status: statusMatch ? statusMatch[1].trim() : '',
+      status: statusMatch ? intern(statusMatch[1].trim()) : '',
       variables: parseNameList(clauses.match(/\bVARIABLES\s*\{([^}]*)\}/i)?.[1]),
     });
   }
@@ -1297,6 +1369,7 @@ function parseObjectTypeRaw(
   name: string,
   content: string,
   masked: string,
+  intern: StringInterner,
   fileName?: string
 ): import('../types/mib').RawMibObject | null {
   // Every clause but the DESCRIPTION is read from `masked`, the same block with
@@ -1307,19 +1380,19 @@ function parseObjectTypeRaw(
 
   // Extract SYNTAX. Kept whole - an enumeration or a size constraint is part
   // of the type, and the details panel reads the values back out of it.
-  const syntax = extractSyntaxClause(masked);
+  const syntax = intern(extractSyntaxClause(masked));
 
   // Extract ACCESS or MAX-ACCESS
   const accessMatch = ACCESS_RE.exec(masked);
-  const access = accessMatch ? accessMatch[1].trim() : '';
+  const access = accessMatch ? intern(accessMatch[1].trim()) : '';
 
   // Extract STATUS
   const statusMatch = STATUS_RE.exec(masked);
-  const status = statusMatch ? statusMatch[1].trim() : '';
+  const status = statusMatch ? intern(statusMatch[1].trim()) : '';
 
   // Extract DESCRIPTION
   const descMatch = DESCRIPTION_RE.exec(content);
-  const description = descMatch ? descMatch[1].trim().replace(/\s+/g, ' ') : '';
+  const description = descMatch ? collapseWhitespace(descMatch[1]) : '';
 
   // Extract OID assignment (parent name and SubID only, no resolution).
   // Shared with every other construct, so an OBJECT-TYPE may be written
@@ -1332,7 +1405,7 @@ function parseObjectTypeRaw(
 
   return {
     name,
-    parentName: parsed.parent,
+    parentName: intern(parsed.parent),
     subid: parsed.subids.length === 1 ? parsed.subids[0] : parsed.subids,
     type: 'OBJECT-TYPE',
     syntax,

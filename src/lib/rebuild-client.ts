@@ -7,21 +7,23 @@
  * the work off the main thread.
  *
  * The worker is shut down once it has been idle for WORKER_IDLE_MS. Its parse
- * cache holds every file's content and parse - as much memory as the rest of
- * the app put together - and is only worth keeping across rebuilds that come
- * close together, such as the files of one batch. A rebuild after that sends
- * the contents again and re-parses (about 0.3 s per 20 MB, off the main thread).
+ * cache holds every file's parse - more memory than the rest of the app - and
+ * is only worth keeping across rebuilds that come close together. A rebuild
+ * after that reads the contents again and re-parses them, off the main thread
+ * (about 0.3 s per 20 MB of MIBs).
  *
  * Falls back to running the same pipeline inline if a worker cannot be created.
  */
 
-import type { StoredMibMeta } from '../types/mib';
-import { getMibsByIds } from './indexeddb';
+import type { StoredMibMetadata } from '../types/mib';
 import { runRebuild, clearParseCache } from './rebuild';
 import type { RebuildInputMib, RebuildResult } from './rebuild';
 import { packTree, unpackTree, estimateMergedTreeSize } from './tree-codec';
 import { beginDescriptionTree, releasePendingDescriptions } from './description-store';
 import type { RebuildRequest, RebuildResponse } from '../workers/rebuild.worker';
+
+export type RebuildMibInput = StoredMibMetadata & { content?: string };
+export type ContentLoader = (ids: string[]) => Promise<Map<string, string>>;
 
 type ResultHandler = (result: RebuildResult) => void;
 
@@ -99,6 +101,23 @@ function resetWorker(reason = 'The rebuild worker stopped unexpectedly'): void {
 }
 
 /**
+ * Release all cached parses by terminating the rebuild worker and clearing the
+ * main-thread fallback cache (e.g. after clearing or deleting all MIBs).
+ */
+export function clearRebuildCache(): void {
+  clearParseCache();
+  if (pendingRequests.size > 0) {
+    resetWorker('Rebuild cancelled: MIB storage cleared');
+  } else {
+    cancelIdleShutdown();
+    worker?.terminate();
+    worker = null;
+    idsKnownToWorker = new Set();
+    invalidatedDuringRequest.clear();
+  }
+}
+
+/**
  * Mark MIB ids as modified so the next rebuild sends their updated content to
  * the worker instead of relying on its previously cached parse.
  */
@@ -111,27 +130,37 @@ export function invalidateCachedMibs(ids: Iterable<string>): void {
   }
 }
 
-/** A record to rebuild from. The content is read from IndexedDB when absent. */
-export type RebuildSourceMib = StoredMibMeta & { content?: string };
-
-/**
- * Content is only sent for files the worker has not cached, and only those
- * are read from IndexedDB.
- */
-async function toInput(mibs: RebuildSourceMib[], sendAll: boolean): Promise<RebuildInputMib[]> {
-  const needed = mibs.filter(mib => sendAll || !idsKnownToWorker.has(mib.id));
-  const toLoad = needed.filter(mib => mib.content === undefined).map(mib => mib.id);
-  const loaded = new Map<string, string>();
-  if (toLoad.length > 0) {
-    for (const record of await getMibsByIds(toLoad)) loaded.set(record.id, record.content);
+function getIdsNeedingContent(
+  mibs: RebuildMibInput[],
+  sendAll: boolean,
+  requiredIds?: Set<string>
+): string[] {
+  const ids: string[] = [];
+  for (const mib of mibs) {
+    const needs = sendAll || (requiredIds ? requiredIds.has(mib.id) : !idsKnownToWorker.has(mib.id));
+    if (needs && mib.content === undefined) {
+      ids.push(mib.id);
+    }
   }
-  const neededIds = new Set(needed.map(mib => mib.id));
-  return mibs.map(mib => ({
-    id: mib.id,
-    fileName: mib.fileName,
-    mibName: mib.mibName,
-    content: neededIds.has(mib.id) ? mib.content ?? loaded.get(mib.id) : undefined,
-  }));
+  return ids;
+}
+
+/** Content is only sent for files the worker has not cached */
+function buildInput(
+  mibs: RebuildMibInput[],
+  sendAll: boolean,
+  loaded?: Map<string, string>,
+  requiredIds?: Set<string>
+): RebuildInputMib[] {
+  return mibs.map(mib => {
+    const needs = sendAll || (requiredIds ? requiredIds.has(mib.id) : !idsKnownToWorker.has(mib.id));
+    return {
+      id: mib.id,
+      fileName: mib.fileName,
+      mibName: mib.mibName,
+      content: needs ? (mib.content ?? loaded?.get(mib.id)) : undefined,
+    };
+  });
 }
 
 function postRebuild(
@@ -210,34 +239,21 @@ function postRebuild(
   });
 }
 
-// toInput for when every content the worker needs is on the records
-function toInputSync(mibs: RebuildSourceMib[]): RebuildInputMib[] {
-  return mibs.map(mib => ({
-    id: mib.id,
-    fileName: mib.fileName,
-    mibName: mib.mibName,
-    content: idsKnownToWorker.has(mib.id) ? undefined : mib.content,
-  }));
-}
-
 /**
  * Run the pipeline on this thread, leaving the same memory behind as the
- * worker path would: a tree without descriptions, and no parse cache.
+ * worker path does: a tree without descriptions, and no parse cache.
  */
 async function rebuildOnMainThread(
-  mibs: RebuildSourceMib[],
+  input: RebuildInputMib[],
   onResult: ResultHandler
 ): Promise<RebuildResult> {
   let descriptionToken: number | null = null;
-  const toLazy = (result: RebuildResult): RebuildResult => {
-    const packed = packTree(result.tree);
-    descriptionToken = beginDescriptionTree(packed.descriptions ?? []);
-    return { ...result, tree: unpackTree(packed, { lazyDescriptions: true }) };
-  };
-
   try {
-    const input = await toInput(mibs, true);
-    const result = await runRebuild({ mibs: input }, r => onResult(toLazy(r)));
+    const result = await runRebuild({ mibs: input }, r => {
+      const packed = packTree(r.tree);
+      descriptionToken = beginDescriptionTree(packed.descriptions ?? []);
+      onResult({ ...r, tree: unpackTree(packed, { lazyDescriptions: true }) });
+    });
     if (descriptionToken !== null) releasePendingDescriptions(descriptionToken);
     return { ...result, tree: [] };
   } finally {
@@ -252,33 +268,43 @@ async function rebuildOnMainThread(
  * The returned promise settles once the write has finished.
  */
 export async function requestRebuild(
-  mibs: RebuildSourceMib[],
-  onResult: ResultHandler
+  mibs: RebuildMibInput[],
+  onResult: ResultHandler,
+  loadContents?: ContentLoader
 ): Promise<RebuildResult> {
   const activeWorker = getWorker();
 
   if (!activeWorker) {
-    return rebuildOnMainThread(mibs, onResult);
+    const idsToLoad = loadContents ? getIdsNeedingContent(mibs, true) : [];
+    const loaded = idsToLoad.length > 0 && loadContents ? await loadContents(idsToLoad) : undefined;
+    return rebuildOnMainThread(buildInput(mibs, true, loaded), onResult);
   }
 
   let result: RebuildResult;
   try {
-    const anyToLoad = mibs.some(mib => mib.content === undefined && !idsKnownToWorker.has(mib.id));
-    // Posted without an await when nothing has to be read, so the request
-    // goes out in the same tick
-    const input = anyToLoad ? await toInput(mibs, false) : toInputSync(mibs);
-    result = await postRebuild(activeWorker, input, onResult);
+    const idsToLoad = loadContents ? getIdsNeedingContent(mibs, false) : [];
+    const loaded = idsToLoad.length > 0 && loadContents ? await loadContents(idsToLoad) : undefined;
+    result = await postRebuild(activeWorker, buildInput(mibs, false, loaded), onResult);
   } catch (error) {
     // The worker died mid-request. Its cache died with it, so finish the job
     // on this thread rather than leaving the caller with nothing.
     console.warn('Rebuild worker failed, running on the main thread:', error);
-    return rebuildOnMainThread(mibs, onResult);
+    const idsToLoad = loadContents ? getIdsNeedingContent(mibs, true) : [];
+    const loaded = idsToLoad.length > 0 && loadContents ? await loadContents(idsToLoad) : undefined;
+    return rebuildOnMainThread(buildInput(mibs, true, loaded), onResult);
   }
 
-  // The worker lost a cache entry we thought it had - resend everything once
+  // The worker lost a cache entry we thought it had - resend missing contents once
   if (result.missingContentIds?.length) {
-    idsKnownToWorker = new Set();
-    result = await postRebuild(activeWorker, await toInput(mibs, true), onResult);
+    const missingSet = new Set(result.missingContentIds);
+    for (const id of missingSet) idsKnownToWorker.delete(id);
+    const idsToLoad = loadContents ? getIdsNeedingContent(mibs, false, missingSet) : [];
+    const loaded = idsToLoad.length > 0 && loadContents ? await loadContents(idsToLoad) : undefined;
+    result = await postRebuild(
+      activeWorker,
+      buildInput(mibs, false, loaded, missingSet),
+      onResult
+    );
   }
 
   return result;

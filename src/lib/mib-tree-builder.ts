@@ -5,6 +5,15 @@
 
 import type { MibNode, ParsedModule, TreeBuildNode } from '../types/mib';
 
+// Shared immutable empty array for leaf nodes (~95%+ of a MIB tree)
+const EMPTY_CHILDREN: MibNode[] = Object.freeze([]) as unknown as MibNode[];
+
+// Reusable 2-slot tuple for building flat OID strings (`parentOid.subid`).
+// Template literals (`${parentOid}.${subid}`) build deep V8 ConsString chains
+// along the tree depth (~25–35 MB overhead on 62k nodes); `Array.join('.')`
+// allocates a single flat one-byte string directly.
+const OID_PAIR: [string, number | string] = ['', 0];
+
 export class MibTreeBuilder {
   // Nested Symbol Map: ModuleName -> (ObjectName -> TreeBuildNode)
   // Avoids concatenating `"ModuleName::ObjectName"` strings on every register and lookup.
@@ -101,6 +110,14 @@ export class MibTreeBuilder {
 
     // Pass 3: OID Computation
     this.pass3_computeOids();
+
+    // Release large resolution maps before converting to MibNode[] to lower
+    // peak heap (`orphanNodes` and the 25 seed references stay intact).
+    this.moduleSymbols.clear();
+    this.uniqueNameMap.clear();
+    this.importsMap.clear();
+    this.childIndex.clear();
+    this.mergedInto.clear();
 
     // Return tree from seeds
     return this.buildTreeFromSeeds();
@@ -472,10 +489,15 @@ export class MibTreeBuilder {
     // starting from every seed walked the same subtrees once per level of the
     // seed hierarchy.
     const visited = new Set<TreeBuildNode>();
-    for (let i = 0; i < this.seedNodes.length; i++) {
-      const seed = this.seedNodes[i];
-      if (seed.parentName) continue; // Reached through its own parent seed
-      this.computeOidRecursive(seed, visited);
+    try {
+      for (let i = 0; i < this.seedNodes.length; i++) {
+        const seed = this.seedNodes[i];
+        if (seed.parentName) continue; // Reached through its own parent seed
+        this.computeOidRecursive(seed, visited);
+      }
+    } finally {
+      OID_PAIR[0] = '';
+      OID_PAIR[1] = 0;
     }
   }
 
@@ -501,15 +523,13 @@ export class MibTreeBuilder {
     for (let i = 0; i < children.length; i++) {
       const childNode = children[i];
 
-      // Compute child OID from parent OID + child subid
+      // Compute child OID from parent OID + child subid as a flat string
       if (parentOid && childNode.subid !== undefined) {
-        if (Array.isArray(childNode.subid)) {
-          // Multiple SubID support (e.g., { aristaProducts 3011 7124 3282 })
-          childNode.oid = `${parentOid}.${childNode.subid.join('.')}`;
-        } else {
-          // Single SubID
-          childNode.oid = `${parentOid}.${childNode.subid}`;
-        }
+        OID_PAIR[0] = parentOid;
+        OID_PAIR[1] = Array.isArray(childNode.subid)
+          ? childNode.subid.join('.')
+          : childNode.subid;
+        childNode.oid = OID_PAIR.join('.');
 
         // Set parent reference to parent's OID
         childNode.parent = parentOid;
@@ -644,9 +664,14 @@ export class MibTreeBuilder {
 
   private convertToMibNode(node: TreeBuildNode): MibNode {
     const srcChildren = node.children;
-    const children = new Array<MibNode>(srcChildren.length);
-    for (let i = 0; i < srcChildren.length; i++) {
-      children[i] = this.convertToMibNode(srcChildren[i] as TreeBuildNode);
+    let children: MibNode[];
+    if (srcChildren.length === 0) {
+      children = EMPTY_CHILDREN;
+    } else {
+      children = new Array<MibNode>(srcChildren.length);
+      for (let i = 0; i < srcChildren.length; i++) {
+        children[i] = this.convertToMibNode(srcChildren[i] as TreeBuildNode);
+      }
     }
 
     const out: MibNode = {

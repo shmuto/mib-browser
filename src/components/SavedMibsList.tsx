@@ -1,5 +1,5 @@
 import { memo, useState, useCallback, useMemo } from 'react';
-import type { StoredMibMeta } from '../types/mib';
+import type { StoredMibMetadata } from '../types/mib';
 import { FileText, Trash, Download, SquareCheckBig, Square, Search, X, TriangleExclamationPoint } from 'lucide-react';
 import { formatFileSize } from '../lib/storage';
 import ConfirmModal from './ConfirmModal';
@@ -39,11 +39,11 @@ function SortableHeader({ field, sortField, sortOrder, onSort, children }: Sorta
 }
 
 interface SavedMibsListProps {
-  mibs: StoredMibMeta[];
-  onSelect: (mib: StoredMibMeta) => void;
+  mibs: StoredMibMetadata[];
+  onSelect: (mib: StoredMibMetadata) => void;
   onDelete: (id: string) => Promise<void>;
   onBulkDelete?: (ids: string[]) => Promise<void>;
-  onBulkDownload?: (mibs: StoredMibMeta[]) => void;
+  onBulkDownload?: (mibs: StoredMibMetadata[]) => void;
 }
 
 function SavedMibsList({
