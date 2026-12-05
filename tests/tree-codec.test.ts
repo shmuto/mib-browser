@@ -161,3 +161,33 @@ describe('lazy descriptions', () => {
     expect(Object.isFrozen(a.children)).toBe(true);
   });
 });
+
+// Every data field declared on MibNode must survive the packed format, which
+// is what the worker posts and what IndexedDB stores. A field added to the type
+// but not to the codec would otherwise vanish silently after the first rebuild.
+describe('codec covers every MibNode field', () => {
+  const VIEW_ONLY = new Set(['children', 'isExpanded', 'descriptionIndex']);
+  const source = readFileSync(join(import.meta.dir, '..', 'src', 'types', 'mib.ts'), 'utf-8');
+  const body = source.slice(source.indexOf('export interface MibNode'));
+  const fields = [...body.slice(0, body.indexOf('\n}')).matchAll(/^\s+(\w+)\??:\s*([^;]+);/gm)]
+    .map(m => ({ name: m[1], type: m[2].trim() }))
+    .filter(f => !VIEW_ONLY.has(f.name));
+
+  const sample = (name: string, type: string): unknown => {
+    if (name === 'oid') return '1.3.6.1.4.1.42.1';
+    if (name === 'parent') return '1.3.6.1.4.1.42';
+    if (/\[\]$/.test(type)) return [`${name}-a`, `${name}-b`];
+    if (/^string/.test(type)) return `${name}-value`;
+    if (/^number/.test(type)) return 7;
+    if (/^boolean/.test(type)) return true;
+    throw new Error(`no sample value for MibNode.${name}: ${type}; extend this test`);
+  };
+
+  test.each(fields.map(f => [f.name, f.type]))('MibNode.%s round-trips', (name, type) => {
+    const leaf = node('1.3.6.1.4.1.42.1', 'leaf', '1.3.6.1.4.1.42');
+    (leaf as unknown as Record<string, unknown>)[name] = sample(name, type);
+    const root = node('1.3.6.1.4.1.42', 'root', null, { children: [leaf] });
+    const back = unpackTree(structuredClone(packTree([root])))[0].children[0] as unknown as Record<string, unknown>;
+    expect(back[name]).toEqual(sample(name, type));
+  });
+});

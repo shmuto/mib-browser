@@ -38,15 +38,13 @@ bun run build      # Typecheck and build for production into dist/
 
 ---
 
-## Documentation
+## Development
 
-| Document | Contents |
-|---|---|
-| [docs/ARCHITECTURE_EN.md](./docs/ARCHITECTURE_EN.md) | Module map, data flow, state ownership, rendering, and persistence |
-| [docs/MIB_TREE_CONSTRUCTION_EN.md](./docs/MIB_TREE_CONSTRUCTION_EN.md) | MIB parsing, 3-pass tree builder, and conflict detection |
-| [docs/PERFORMANCE_EN.md](./docs/PERFORMANCE_EN.md) | Benchmarks, memory usage, optimizations, invariants, and profiling |
-| [docs/INCREMENTAL_UPDATE_PROPOSAL_EN.md](./docs/INCREMENTAL_UPDATE_PROPOSAL_EN.md) | Reassessment and deferred proposal for incremental tree updates |
-| [test-data/README.md](./test-data/README.md) | Test fixtures and large-corpus generator |
+- [CLAUDE.md](./CLAUDE.md): build, test and benchmark commands.
+- [tests/invariants.test.ts](./tests/invariants.test.ts): the architecture rules (module boundaries, worker messages, packed tree format, row height, parser guards), checked in CI.
+- [test-data/README.md](./test-data/README.md): test fixtures, the large-corpus generator and in-browser profiling.
+- The earlier long-form design documents (architecture, tree construction, performance history) are in the git history at [`511f008`](https://github.com/shmuto/mib-browser/tree/511f008/docs).
+
 
 ---
 

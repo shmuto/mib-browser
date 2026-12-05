@@ -7,7 +7,8 @@
 import { describe, test, expect } from 'bun:test';
 import { readFileSync, readdirSync, statSync, existsSync } from 'fs';
 import { join, relative } from 'path';
-import { parseMibModule } from '../src/lib/mib-parser';
+import { parseMibModule, flattenTree } from '../src/lib/mib-parser';
+import { MibTreeBuilder } from '../src/lib/mib-tree-builder';
 
 const ROOT = join(import.meta.dir, '..');
 const SRC = join(ROOT, 'src');
@@ -88,6 +89,22 @@ describe('parser', () => {
   });
 });
 
+describe('packed tree format', () => {
+  test('per-node string fields are string-table id columns, not per-node strings or side lists', () => {
+    const types = read(join(SRC, 'types/mib.ts'));
+    const nodeBody = types.slice(types.indexOf('export interface MibNode'));
+    const stringFields = [...nodeBody.slice(0, nodeBody.indexOf('\n}')).matchAll(/^\s+(\w+)\??:\s*string\s*;/gm)]
+      .map(m => m[1])
+      // oid and name are unique per node; descriptions are stored in chunks
+      .filter(f => !['oid', 'name', 'description'].includes(f));
+    const codec = read(join(SRC, 'lib/tree-codec.ts'));
+    const packed = codec.slice(codec.indexOf('export interface PackedMibTree'));
+    const packedBody = packed.slice(0, packed.indexOf('\n}'));
+    const missing = stringFields.filter(f => !new RegExp(`\\b${f}Id\\??:\\s*Uint32Array`).test(packedBody));
+    expect(missing).toEqual([]);
+  });
+});
+
 describe('test fixtures', () => {
   test('every fixture in test-data/mibs is asserted on in tests/fixtures.test.ts', () => {
     const fixtures = readdirSync(join(ROOT, 'test-data/mibs')).filter(n => n.endsWith('.txt'));
@@ -100,6 +117,15 @@ describe('test fixtures', () => {
       return !names.some(n => n && ["'", '"', '`'].some(q => tests.includes(q + n + q)));
     });
     expect(unasserted).toEqual([]);
+  });
+
+  test('the fixture tree never holds two nodes with the same OID', () => {
+    const dir = join(ROOT, 'test-data/mibs');
+    const files = readdirSync(dir).filter(n => n.endsWith('.txt') && n !== 'TEST-MISSING-DEP-MIB.txt');
+    const tree = new MibTreeBuilder().buildTree(files.map(n => parseMibModule(read(join(dir, n)), n)));
+    const seen = new Map<string, number>();
+    for (const n of flattenTree(tree)) seen.set(n.oid, (seen.get(n.oid) ?? 0) + 1);
+    expect([...seen].filter(([, c]) => c > 1).map(([oid]) => oid)).toEqual([]);
   });
 });
 
