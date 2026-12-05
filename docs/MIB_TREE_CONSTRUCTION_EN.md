@@ -34,6 +34,8 @@ The MIB tree builder parses multiple MIB modules and merges them into a single S
 | `src/lib/oid-utils.ts` | `getOidPath` — computes every OID prefix from root to target |
 | `src/lib/rebuild.ts` | Full rebuild pipeline, parse cache, error recovery, conflict detection |
 | `src/workers/rebuild.worker.ts` | Runs `rebuild.ts` off the main thread |
+| `src/lib/rebuild-client.ts` | Main-thread side of the worker: sends only uncached contents, idle shutdown, inline fallback |
+| `src/lib/tree-codec.ts` | Packed (columnar) tree format used across the worker boundary and in IndexedDB |
 | `src/hooks/useMibStorage.ts` | React lifecycle integration and state publishing |
 | `src/lib/indexeddb.ts` | Tree and MIB persistence |
 
@@ -82,7 +84,8 @@ interface MibNode {
   syntax: string;         // Whole SYNTAX clause: "INTEGER { up(1), down(2) }"
   access: string;         // ACCESS / MAX-ACCESS
   status: string;         // STATUS
-  description: string;    // DESCRIPTION
+  description: string;    // DESCRIPTION ('' on the main thread; see descriptionIndex)
+  descriptionIndex?: number; // Main thread only: where the description is stored in IndexedDB
   children: MibNode[];    // Child nodes
   isExpanded?: boolean;
   mibName?: string;       // Source module name
@@ -105,11 +108,15 @@ interface TreeBuildNode extends MibNode {
 
 | Map | Type | Purpose |
 |---|---|---|
-| `symbolMap` | `Map<string, TreeBuildNode>` | Keyed by `"ModuleName::ObjectName"` (e.g., `"SNMPv2-MIB::system"`). O(1) module-scoped resolution. Seed nodes use `"SNMPv2-SMI"`. |
-| `nameMap` | `Map<string, TreeBuildNode[]>` | Keyed by `"ObjectName"`. Supports cross-module fallback when a name is globally unique. |
+| `moduleSymbols` | `Map<string, Map<string, TreeBuildNode>>` | Nested `ModuleName → { ObjectName → node }` (e.g., `SNMPv2-MIB → system`). O(1) module-scoped resolution without building `"Module::Name"` strings. Seed nodes are registered under `SNMPv2-SMI`. |
+| `uniqueNameMap` | `Map<string, TreeBuildNode \| null>` | Keyed by `ObjectName`. Holds the node while the name is unique across modules, and `null` once a second module defines it. Drives the cross-module fallback. |
 | `importsMap` | `Map<string, Map<string, string>>` | Maps `ModuleName → { ImportedSymbol → SourceModule }`. Drives `IMPORTS`-based parent lookup. |
 | `seedMap` | `Map<string, TreeBuildNode>` | Direct lookup of predefined standard seed nodes by name. |
-| `childIndex` | `Map<TreeBuildNode, Map<string, TreeBuildNode>>` | Per-parent child lookup keyed by `"name\|subid"`. Makes duplicate detection O(1) instead of scanning `children`. |
+| `seedByOid` | `Map<string, TreeBuildNode>` | Seed lookup by OID, for numeric root-arc assignments like `{ 1 3 6 ... }`. |
+| `mergedInto` | `Map<TreeBuildNode, TreeBuildNode>` | Duplicate node → surviving node, so later references follow the merge. |
+| `childIndex` | `Map<TreeBuildNode, Map<string, TreeBuildNode>>` | Per-parent child lookup keyed by `"name\|subid"`, created lazily once a parent has 8 children (`CHILD_INDEX_THRESHOLD`). Keeps duplicate detection O(1) under wide parents like `enterprises`. |
+
+All of these except the seed lookups (`seedMap`, `seedByOid`) are cleared after Pass 3, before the output tree is built, to lower peak memory.
 
 ---
 
@@ -197,7 +204,7 @@ Extracts every symbol from all parsed modules into lookup maps without linking p
                     └─ mail (1.3.6.1.7)
    ```
    *(Plus `ccitt (0)` and `joint-iso-ccitt (2)` for root-arc anchors.)*
-2. **Module Symbols:** Wraps each `RawMibObject` in a `TreeBuildNode` and registers it in `symbolMap` (`"ModuleName::ObjectName"`) and `nameMap` (`"ObjectName"`).
+2. **Module Symbols:** Wraps each `RawMibObject` in a `TreeBuildNode` and registers it in `moduleSymbols` (`ModuleName → ObjectName`) and `uniqueNameMap` (`ObjectName`).
 3. **`IMPORTS` Map:** Records each module's `Symbol → SourceModule` mappings in `importsMap`.
 
 ---
@@ -207,18 +214,17 @@ Extracts every symbol from all parsed modules into lookup maps without linking p
 Connects each node to its parent using `resolveParent()` in strict priority order:
 
 ```typescript
-function resolveParent(node: TreeBuildNode, moduleName: string): TreeBuildNode | null {
-  const parentName = node.parentName;
-  if (!parentName) return null;
+function resolveParent(node: TreeBuildNode): TreeBuildNode | null {
+  const parentName = node.parentName!;
 
   // 1. Same module
-  const sameModule = symbolMap.get(`${moduleName}::${parentName}`);
+  const sameModule = moduleSymbols.get(node.moduleName)?.get(parentName);
   if (sameModule) return sameModule;
 
   // 2. Declared IMPORTS source
-  const declaredSource = importsMap.get(moduleName)?.get(parentName);
+  const declaredSource = importsMap.get(node.moduleName)?.get(parentName);
   if (declaredSource) {
-    const imported = symbolMap.get(`${declaredSource}::${parentName}`);
+    const imported = moduleSymbols.get(declaredSource)?.get(parentName);
     if (imported) return imported;
   }
 
@@ -228,19 +234,18 @@ function resolveParent(node: TreeBuildNode, moduleName: string): TreeBuildNode |
 
   // 3b. Numeric root arc (e.g., ::= { 1 3 6 1 4 1 99999 })
   if (/^\d+$/.test(parentName)) {
-    const rootArc = seedNodes.find(s => s.oid === parentName);
+    const rootArc = seedByOid.get(parentName);
     if (rootArc) return rootArc;
   }
 
   // 4. Global fallback: only if unique AND not explicitly imported from elsewhere
   if (declaredSource) return null;
-  const candidates = nameMap.get(parentName);
-  return candidates?.length === 1 ? candidates[0] : null;
+  return uniqueNameMap.get(parentName) ?? null; // null when not unique
 }
 ```
 
 Why this order matters:
-- **Respecting `IMPORTS`:** If a module explicitly imports an anchor from `VENDOR-B-SMI`, step 4 is skipped so it cannot accidentally attach to a same-named node in an unrelated vendor's module. Instead, it becomes an orphan and triggers a clear missing-dependency report. Step 3 runs first because modules commonly import `enterprises` from `SNMPv2-SMI` without loading `SNMPv2-SMI` itself.
+- **Respecting `IMPORTS`:** If a module explicitly imports an anchor from `VENDOR-B-SMI`, step 4 is skipped so it cannot accidentally attach to a same-named node in an unrelated vendor's module. Instead, it becomes an orphan and is reported—as a missing dependency if `VENDOR-B-SMI` is not loaded, or as an unplaced definition if it is loaded but does not define the anchor. Step 3 runs first because modules commonly import `enterprises` from `SNMPv2-SMI` without loading `SNMPv2-SMI` itself.
 - **Numeric root arcs:** `::= { 1 3 6 ... }` starts with the numeric arc `1` (`iso`), handled by step 3b.
 
 #### Duplicate Detection & Merging (`attachChild`)
@@ -272,7 +277,7 @@ function attachChild(parent: TreeBuildNode, node: TreeBuildNode): void {
 ```
 
 - Whichever definition is linked first survives in the tree; the files are still compared afterward for conflict reporting.
-- `mergedInto` ensures that subsequent objects referencing a merged-away anchor in `symbolMap` are redirected to the surviving node instead of disappearing into a detached subtree.
+- `mergedInto` ensures that subsequent objects referencing a merged-away anchor in `moduleSymbols` are redirected to the surviving node instead of disappearing into a detached subtree.
 
 Nodes whose parent cannot be found are added to `orphanNodes`.
 
@@ -289,13 +294,12 @@ Retries linking nodes in `orphanNodes` for up to **3 rounds** (stopping early on
 Computes absolute OIDs top-down from root seed nodes:
 
 ```typescript
-function computeOidRecursive(node: TreeBuildNode, visited: Set<string>): void {
-  const key = `${node.moduleName}::${node.name}`;
-  if (visited.has(key)) {
-    console.error('[Cycle Detected]', key);
+function computeOidRecursive(node: TreeBuildNode, visited: Set<TreeBuildNode>): void {
+  if (visited.has(node)) {
+    console.error('[Cycle Detected]', `${node.moduleName}::${node.name}`);
     return;
   }
-  visited.add(key);
+  visited.add(node);
 
   for (const child of node.children) {
     if (node.oid && child.subid !== undefined) {
@@ -307,16 +311,17 @@ function computeOidRecursive(node: TreeBuildNode, visited: Set<string>): void {
     computeOidRecursive(child, visited);
   }
 
-  visited.delete(key); // Track current root-to-node path only
+  visited.delete(node); // Track current root-to-node path only
 }
 
+const visited = new Set<TreeBuildNode>();
 for (const seed of seedNodes) {
   if (seed.parentName) continue; // Start only from top-level roots
-  computeOidRecursive(seed, new Set());
+  computeOidRecursive(seed, visited);
 }
 ```
 
-- **Backtracking `visited`:** Removing `key` on unwind lets one `Set` track the active ancestor path without false-positive cycle reports or O(nodes × depth) set allocations.
+- **Backtracking `visited`:** Keyed by node identity (no per-node key strings). Removing the node on unwind lets one `Set` track the active ancestor path without false-positive cycle reports or O(nodes × depth) set allocations.
 - **Root-only starts:** Because seed nodes form a chain (`iso → org → dod → ...`), starting only from parentless roots ensures every subtree is computed exactly once.
 
 ### OID Path Helper (`src/lib/oid-utils.ts`)
@@ -333,12 +338,12 @@ getOidPath("1.3.6.1.2") // → ["1", "1.3", "1.3.6", "1.3.6.1", "1.3.6.1.2"]
 
 After Pass 2.5, remaining orphans fall into two categories:
 
-1. **Missing dependencies (`detectMissingMibs`):** An orphan whose `parentName` is listed in its module's `IMPORTS`. `buildTree()` throws an error naming the missing modules (`Missing MIB dependencies: ...`).
-2. **Unresolved anchors (`getUnresolvedOrphans`):** An orphan whose `parentName` is neither defined anywhere nor listed in `IMPORTS`. These cannot be placed in the tree; `rebuild.ts` attributes them to their source files (`RebuildResult.unplacedFiles`) so the UI surfaces a warning while keeping the rest of the file's definitions in the tree.
+1. **Missing dependencies (`detectMissingMibs`):** An orphan whose `parentName` is imported (per its module's `IMPORTS`) from a module that is **not loaded at all**. `buildTree()` throws an error naming the missing modules (`Missing MIB dependencies: ...`).
+2. **Unresolved anchors (`getUnresolvedOrphans`):** Every other orphan—an anchor defined nowhere and not imported, or an anchor imported from a module that *is* loaded but does not define it (e.g., LibreNMS ships two different `ALCATEL-IND1-BASE` files, each defining anchors the other lacks). These cannot be placed in the tree; `rebuild.ts` attributes them to their source files (`RebuildResult.unplacedFiles`) so the UI surfaces a warning while keeping the rest of the collection—and the rest of the file's definitions—in the tree.
 
 ### Automatic Exclusion & Retry (`rebuild.ts`)
 
-When `buildTree()` throws a missing-dependency error, `runRebuild()` catches it, excludes every module that depends on the missing MIBs, records the error on those files, and retries with a fresh `MibTreeBuilder` instance (up to **10 retries**). A single broken or incomplete MIB never blocks the rest of the collection.
+When `buildTree()` throws a missing-dependency error, `runRebuild()` catches it, excludes every module that imports from the missing MIBs, records the error on those files, and retries with a fresh `MibTreeBuilder` instance (up to **10 retries**). A single broken or incomplete MIB never blocks the rest of the collection.
 
 ---
 
@@ -347,15 +352,14 @@ When `buildTree()` throws a missing-dependency error, `runRebuild()` catches it,
 ### Triggers
 A rebuild runs on:
 1. MIB file upload (once at the end of a multi-file batch)
-2. MIB file deletion
-3. JSON import
-4. Manual **Rebuild Tree** button click
+2. MIB file deletion (unless no files remain, in which case the tree is cleared)
+3. Manual **Rebuild Tree** button click
 
 ### Pipeline Steps (`src/lib/rebuild.ts`)
-1. **Resolve modules:** Reuse unchanged `ParsedModule`s from the session-scoped `parseCache`; parse only new or modified files.
+1. **Resolve modules:** Reuse unchanged `ParsedModule`s from the in-memory `parseCache` (compared by content fingerprint); parse only new or modified files, or every file if the worker was restarted after idling.
 2. **Build tree:** Run `MibTreeBuilder.buildTree(modules)` with the missing-dependency exclusion/retry loop.
 3. **Bookkeeping:** Flatten the tree to compute per-file node counts, record unplaced-anchor warnings, and run conflict detection.
-4. **Publish & persist:** Post `{ tree, textualConventions, files }` back to the main thread so React renders immediately, then persist `mergedTree` to IndexedDB in the worker while the main thread writes changed MIB metadata in a single batched `saveMibs()` transaction.
+4. **Publish & persist:** Pack the tree and post `{ packedTree, textualConventions, files }` back to the main thread so React renders immediately, then persist the packed tree (and its description chunks) to IndexedDB in the worker while the main thread writes changed MIB metadata in a single batched `saveMibMetadata()` transaction.
 
 ### Conflict Detection
 
@@ -372,7 +376,7 @@ Two kinds of conflicts are reported in each file's `conflicts` array:
 MIB File Upload / Delete / Rebuild
         │
         ▼
-[Main Thread] getAllMibs() → post uncached contents to Rebuild Worker
+[Main Thread] getAllMibMetadata() + getMibContents(uncached ids) → Rebuild Worker
         │
         ▼
 [Worker] parseMibModule() (reusing session parseCache)
@@ -391,13 +395,17 @@ MIB File Upload / Delete / Rebuild
         ▼
 [Worker] Per-file bookkeeping (node counts, conflicts, errors)
         │
+        ▼
+[Worker] packTree() → post packed tree (buffers transferred)
+        │
         ├──────────────────────────────┐
         ▼                              ▼
 [Main Thread]                   [Worker]
-  • Publish state to React        • saveMergedTree() → IndexedDB
+  • unpackTree (no descriptions)  • savePackedMergedTree() → IndexedDB
+  • Publish state to React          (tree record + description chunks)
   • MibTreeView renders           • post { persisted }
-    virtualized window
-  • saveMibs(changed) (1 tx)
+    virtualized window            • idle 10 s → terminated
+  • saveMibMetadata(changed) (1 tx)
 ```
 
 ---
@@ -408,11 +416,11 @@ MIB File Upload / Delete / Rebuild
 |---|---|
 | **3-pass separation** | Decoupling registration, linking, and OID computation naturally handles forward references and keeps each stage independently testable. |
 | **Predefined seed nodes** | Guarantees a valid standard SNMP root hierarchy (`iso(1)` down to `enterprises` and `mib-2`) even when `SNMPv2-SMI` isn't uploaded. |
-| **Multi-map indexing** | `symbolMap`, `nameMap`, `importsMap`, and `childIndex` keep parent lookup and duplicate detection O(1). |
+| **Multi-map indexing** | `moduleSymbols`, `uniqueNameMap`, `importsMap`, and `childIndex` keep parent lookup and duplicate detection O(1). |
 | **Orphan rescue loop** | Makes the builder independent of file upload order while bounding retries to prevent infinite loops. |
 | **Error isolation** | Excluding modules with missing dependencies ensures one incomplete file never prevents viewing the rest of the MIBs. |
-| **Worker + in-memory parse cache** | Offloads parsing, tree building, and IndexedDB tree writes off the main thread so the UI stays responsive. |
-| **Persisted merged tree** | Avoids rebuilding on page reload; startup renders directly from IndexedDB. |
+| **Worker + in-memory parse cache** | Offloads parsing, tree building, and IndexedDB tree writes off the main thread so the UI stays responsive. The worker is shut down after 10 s idle so its cache does not stay in memory all session. |
+| **Persisted merged tree** | Avoids rebuilding on page reload; startup renders directly from IndexedDB (packed tree record; descriptions read on demand). |
 
 ---
 
@@ -435,7 +443,8 @@ MIB File Upload / Delete / Rebuild
 | `pass3_computeOids()` | `mib-tree-builder.ts` | Compute absolute OIDs from root seeds |
 | `resolveParent()` | `mib-tree-builder.ts` | Resolve a node's parent with priority fallbacks |
 | `attachChild()` / `resolveMerged()` | `mib-tree-builder.ts` | Link children and merge duplicate definitions |
-| `detectMissingMibs()` | `mib-tree-builder.ts` | Identify unloaded modules referenced by orphans |
+| `detectMissingMibs()` | `mib-tree-builder.ts` | Identify unloaded modules that orphans import their anchors from |
+| `getUnresolvedOrphans()` | `mib-tree-builder.ts` | List every definition left out of the tree, with the anchor that stranded it |
 | `runRebuild()` | `rebuild.ts` | End-to-end rebuild, caching, retry, and bookkeeping |
 | `rebuildAllTrees()` | `useMibStorage.ts` | Trigger worker rebuild and publish React state |
 
@@ -457,7 +466,7 @@ For measured timings and profiling instructions, see [PERFORMANCE_EN.md](./PERFO
 
 ### Space Complexity
 
-`O(n)` overall—roughly three lookup maps (`symbolMap`, `nameMap`, `childIndex`) plus two tree representations (working `TreeBuildNode` tree and output `MibNode` tree).
+`O(n)` overall—a few lookup maps (`moduleSymbols`, `uniqueNameMap`, `childIndex`, …) plus two tree representations (working `TreeBuildNode` tree and output `MibNode` tree). The lookup maps are cleared before the output tree is built, so they and the output tree are not alive at the same time.
 
 ---
 
@@ -479,7 +488,7 @@ For measured timings and profiling instructions, see [PERFORMANCE_EN.md](./PERFO
 - **Fix:** Correct the parent reference and click **Rebuild Tree**.
 
 ### Rebuilds feel slow on very large collections
-- **Cause:** Every mutation still rebuilds and rewrites the full merged tree in IndexedDB (even though unchanged files hit the parse cache and work runs in a Web Worker).
+- **Cause:** Every mutation still rebuilds and rewrites the full merged tree in IndexedDB (even though unchanged files hit the parse cache and work runs in a Web Worker). A rebuild more than 10 s after the previous one also re-parses every file, because the idle worker and its cache have been shut down.
 - **Notes:**
   - Bulk uploads rebuild once at the end—if you see one rebuild per file, verify `skipReload` is passed through.
   - Remove unused MIBs to reduce total tree size.

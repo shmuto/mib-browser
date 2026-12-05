@@ -17,7 +17,7 @@ SNMP MIB ファイルをブラウザ上で閲覧・解析できるクライア�
 - **検索・フィルタリング:** オブジェクト名・OID・説明文での検索、**Traps only**（`NOTIFICATION-TYPE` / `TRAP-TYPE` のみ表示）、単一子ノードの連鎖を折りたたむ **Compact view** に対応しています。
 - **ノード詳細表示:** OID、`MODULE::object` 表記、構文（`SYNTAX`）、列挙値（`INTEGER` / `TEXTUAL-CONVENTION`）、通知の varbind、説明文、参照元ファイルを確認できます。
 - **診断機能:** 未読み込みの `IMPORTS` 依存関係、配置できない定義、同一モジュール定義の競合（フィールド単位の差分表示）を検出して報告します。
-- **大規模コレクション対応:** 仮想スクロールによるツリー描画で、数万ノード規模の MIB でも軽快に動作します。
+- **大規模コレクション対応:** パースとツリー構築は Web Worker で行い、仮想スクロールによるツリー描画で数万ノード規模の MIB でも軽快に動作します。MIB 本文や DESCRIPTION は表示するまで IndexedDB に置いたままにするため、メモリ使用量も抑えています。
 
 **対応する SMI 構文:** `MODULE-IDENTITY`、`OBJECT-IDENTITY`、`OBJECT IDENTIFIER`、`OBJECT-TYPE`、`TEXTUAL-CONVENTION`、`NOTIFICATION-TYPE`、`TRAP-TYPE`、`OBJECT-GROUP`、`NOTIFICATION-GROUP`、`MODULE-COMPLIANCE`、複数サブ識別子の指定、ルートアーク起点の定義（IEEE 802.1 など）。
 
@@ -44,7 +44,7 @@ bun run build      # 型チェック後、dist/ へ本番ビルド
 |---|---|
 | [docs/ARCHITECTURE_EN.md](./docs/ARCHITECTURE_EN.md) | モジュール構成、データフロー、状態管理、描画、永続化 |
 | [docs/MIB_TREE_CONSTRUCTION_EN.md](./docs/MIB_TREE_CONSTRUCTION_EN.md) | MIB パース処理、3 パスツリー構築、競合検出の詳細 |
-| [docs/PERFORMANCE_EN.md](./docs/PERFORMANCE_EN.md) | ベンチマーク、最適化内容、設計上の不変条件、計測方法 |
+| [docs/PERFORMANCE_EN.md](./docs/PERFORMANCE_EN.md) | ベンチマーク、メモリ使用量、最適化内容、設計上の不変条件、計測方法 |
 | [docs/INCREMENTAL_UPDATE_PROPOSAL_EN.md](./docs/INCREMENTAL_UPDATE_PROPOSAL_EN.md) | 差分ツリー更新の再評価と実装済み改善のまとめ |
 | [test-data/README.md](./test-data/README.md) | テスト用フィクスチャと大規模コーパス生成スクリプト |
 

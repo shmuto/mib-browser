@@ -23,9 +23,10 @@ function toMetadata(record: StoredMibRawRecord): StoredMibMetadata {
 }
 
 // Cached connection.
-// Opening a new connection for every operation is expensive: a tree rebuild
-// performs one write per MIB file, which used to mean one `indexedDB.open()`
-// per file. The connection is reused and only dropped when it actually closes.
+// Opening a new connection for every operation is expensive: it used to mean
+// one `indexedDB.open()` per MIB file on uploads and rebuilds. The connection
+// is reused and only dropped when it actually closes. The worker and the main
+// thread each hold their own.
 let dbPromise: Promise<IDBDatabase> | null = null;
 
 // Open IndexedDB database (connection is cached and reused)
@@ -162,7 +163,9 @@ export async function getMibContents(ids: string[]): Promise<Map<string, string>
   });
 }
 
-// Get all MIBs including raw content (joins metadata and content stores)
+// Get all MIBs including raw content (joins metadata and content stores).
+// The app itself does not call this: it reads metadata with getAllMibMetadata
+// and loads content per id, so that raw text stays out of main-thread memory.
 export async function getAllMibs(): Promise<StoredMibData[]> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
