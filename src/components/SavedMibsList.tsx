@@ -1,4 +1,4 @@
-import { useState, useCallback, useMemo } from 'react';
+import { memo, useState, useCallback, useMemo } from 'react';
 import type { StoredMibData } from '../types/mib';
 import { FileText, Trash, Download, SquareCheckBig, Square, Search, X, TriangleExclamationPoint } from 'lucide-react';
 import { formatFileSize } from '../lib/storage';
@@ -6,6 +6,37 @@ import ConfirmModal from './ConfirmModal';
 
 type SortField = 'name' | 'uploadedAt' | 'size';
 type SortOrder = 'asc' | 'desc';
+
+// Shared formatter: calling `new Date(ts).toLocaleDateString()` per row on
+// every render creates an Intl.DateTimeFormat per call (~50 ms for 400 rows).
+const DATE_FORMATTER = new Intl.DateTimeFormat();
+
+interface SortableHeaderProps {
+  field: SortField;
+  sortField: SortField;
+  sortOrder: SortOrder;
+  onSort: (field: SortField) => void;
+  children: React.ReactNode;
+}
+
+function SortableHeader({ field, sortField, sortOrder, onSort, children }: SortableHeaderProps) {
+  const isActive = sortField === field;
+  return (
+    <th
+      className="px-2 py-2 text-left text-xs font-medium text-gray-600 cursor-pointer hover:bg-gray-100 transition-colors"
+      onClick={() => onSort(field)}
+    >
+      <div className="flex items-center gap-1">
+        {children}
+        {isActive && (
+          <span className="text-blue-600">
+            {sortOrder === 'asc' ? '↑' : '↓'}
+          </span>
+        )}
+      </div>
+    </th>
+  );
+}
 
 interface SavedMibsListProps {
   mibs: StoredMibData[];
@@ -15,7 +46,7 @@ interface SavedMibsListProps {
   onBulkDownload?: (mibs: StoredMibData[]) => void;
 }
 
-export default function SavedMibsList({
+function SavedMibsList({
   mibs,
   onSelect,
   onDelete,
@@ -24,8 +55,11 @@ export default function SavedMibsList({
 }: SavedMibsListProps) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [searchQuery, setSearchQuery] = useState('');
-  const [sortField, setSortField] = useState<SortField>('uploadedAt');
-  const [sortOrder, setSortOrder] = useState<SortOrder>('desc');
+  const [sort, setSort] = useState<{ field: SortField; order: SortOrder }>({
+    field: 'uploadedAt',
+    order: 'desc',
+  });
+  const { field: sortField, order: sortOrder } = sort;
 
   // Confirm modal state
   const [confirmModal, setConfirmModal] = useState<{
@@ -127,6 +161,14 @@ export default function SavedMibsList({
     }
   }, [selectedIds, mibs, onBulkDownload]);
 
+  const handleSort = useCallback((field: SortField) => {
+    setSort(prev =>
+      prev.field === field
+        ? { field, order: prev.order === 'asc' ? 'desc' : 'asc' }
+        : { field, order: 'asc' }
+    );
+  }, []);
+
   if (mibs.length === 0) {
     return (
       <div className="p-4 text-center text-gray-400">
@@ -137,34 +179,6 @@ export default function SavedMibsList({
 
   const allSelected = selectedIds.size === filteredMibs.length && filteredMibs.length > 0;
   const someSelected = selectedIds.size > 0;
-
-  const handleSort = (field: SortField) => {
-    if (sortField === field) {
-      setSortOrder(sortOrder === 'asc' ? 'desc' : 'asc');
-    } else {
-      setSortField(field);
-      setSortOrder('asc');
-    }
-  };
-
-  const SortableHeader = ({ field, children }: { field: SortField; children: React.ReactNode }) => {
-    const isActive = sortField === field;
-    return (
-      <th
-        className="px-2 py-2 text-left text-xs font-medium text-gray-600 cursor-pointer hover:bg-gray-100 transition-colors"
-        onClick={() => handleSort(field)}
-      >
-        <div className="flex items-center gap-1">
-          {children}
-          {isActive && (
-            <span className="text-blue-600">
-              {sortOrder === 'asc' ? '↑' : '↓'}
-            </span>
-          )}
-        </div>
-      </th>
-    );
-  };
 
   return (
     <div className="flex flex-col h-full">
@@ -239,10 +253,10 @@ export default function SavedMibsList({
                     {allSelected ? <SquareCheckBig size={14} /> : <Square size={14} />}
                   </button>
                 </th>
-                <SortableHeader field="name">Name</SortableHeader>
-                <SortableHeader field="size">Size</SortableHeader>
+                <SortableHeader field="name" sortField={sortField} sortOrder={sortOrder} onSort={handleSort}>Name</SortableHeader>
+                <SortableHeader field="size" sortField={sortField} sortOrder={sortOrder} onSort={handleSort}>Size</SortableHeader>
                 <th className="px-2 py-2 text-left text-xs font-medium text-gray-600">Nodes</th>
-                <SortableHeader field="uploadedAt">Date</SortableHeader>
+                <SortableHeader field="uploadedAt" sortField={sortField} sortOrder={sortOrder} onSort={handleSort}>Date</SortableHeader>
                 <th className="px-2 py-2 w-8"></th>
               </tr>
             </thead>
@@ -306,7 +320,7 @@ export default function SavedMibsList({
 
                     {/* Date */}
                     <td className="px-2 py-2 text-gray-600 whitespace-nowrap">
-                      {new Date(mib.uploadedAt).toLocaleDateString()}
+                      {DATE_FORMATTER.format(mib.uploadedAt)}
                     </td>
 
                     {/* Delete */}
@@ -350,3 +364,5 @@ export default function SavedMibsList({
     </div>
   );
 }
+
+export default memo(SavedMibsList);

@@ -95,8 +95,27 @@ async function collectEntry(entry: FileSystemEntry, collected: File[]): Promise<
 
   if (entry.isDirectory) {
     const children = await readDirectoryEntries(entry as FileSystemDirectoryEntry);
-    for (const child of children) {
-      await collectEntry(child, collected);
+    // Start reading sibling files concurrently while preserving the directory
+    // listing order in `collected`.
+    const pendingFiles = new Map<number, Promise<File | null>>();
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      if (!isIgnoredEntryName(child.name) && child.isFile) {
+        pendingFiles.set(i, readEntryFile(child as FileSystemFileEntry));
+      }
+    }
+
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      if (isIgnoredEntryName(child.name)) continue;
+
+      const pendingFile = pendingFiles.get(i);
+      if (pendingFile) {
+        const file = await pendingFile;
+        if (file) collected.push(file);
+      } else if (child.isDirectory) {
+        await collectEntry(child, collected);
+      }
     }
   }
 }

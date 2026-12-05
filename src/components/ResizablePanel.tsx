@@ -34,13 +34,8 @@ export default function ResizablePanel({
 
   const [isDragging, setIsDragging] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
-
-  // Save to localStorage whenever width changes
-  useEffect(() => {
-    if (storageKey) {
-      writeSetting(storageKey, String(leftWidth));
-    }
-  }, [leftWidth, storageKey]);
+  const leftWidthRef = useRef(leftWidth);
+  leftWidthRef.current = leftWidth;
 
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
@@ -57,6 +52,7 @@ export default function ResizablePanel({
 
       // Clamp between min and max
       const clampedWidth = Math.min(Math.max(newLeftWidth, minLeftWidth), maxLeftWidth);
+      leftWidthRef.current = clampedWidth;
       setLeftWidth(clampedWidth);
     },
     [isDragging, minLeftWidth, maxLeftWidth]
@@ -64,7 +60,10 @@ export default function ResizablePanel({
 
   const handleMouseUp = useCallback(() => {
     setIsDragging(false);
-  }, []);
+    if (storageKey) {
+      writeSetting(storageKey, String(leftWidthRef.current));
+    }
+  }, [storageKey]);
 
   useEffect(() => {
     if (isDragging) {

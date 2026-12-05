@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import type { StorageInfo } from '../types/mib';
 import { Trash, HardDrive, RefreshCw } from 'lucide-react';
 import { formatFileSize } from '../lib/storage';
@@ -11,7 +11,7 @@ interface StorageManagerProps {
   onRebuildTree: () => Promise<void>;
 }
 
-export default function StorageManager({ storageInfo, onClearAll, onRebuildTree }: StorageManagerProps) {
+function StorageManager({ storageInfo, onClearAll, onRebuildTree }: StorageManagerProps) {
   const [isConfirmOpen, setIsConfirmOpen] = useState(false);
   const [isRebuilding, setIsRebuilding] = useState(false);
 
@@ -84,3 +84,5 @@ export default function StorageManager({ storageInfo, onClearAll, onRebuildTree 
     </div>
   );
 }
+
+export default memo(StorageManager);

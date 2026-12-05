@@ -152,4 +152,38 @@ END`;
     expect(needs?.missingDependencies).toEqual(['RB-ABSENT-MIB']);
     expect(needs?.nodeCount).toBe(0);
   });
+
+  test('reports differing definitions in two files of the same module, with the OID', async () => {
+    const version = (description: string) => `RB-DUP-MIB DEFINITIONS ::= BEGIN
+IMPORTS OBJECT-TYPE, enterprises FROM SNMPv2-SMI;
+rbDup OBJECT IDENTIFIER ::= { enterprises 7779 }
+rbDupLeaf OBJECT-TYPE
+    SYNTAX      INTEGER
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "${description}"
+    ::= { rbDup 1 }
+END`;
+
+    const result = await runRebuild({
+      mibs: [
+        { id: 'dup-a', fileName: 'rb-dup-a.txt', mibName: 'RB-DUP-MIB', content: version('first') },
+        { id: 'dup-b', fileName: 'rb-dup-b.txt', mibName: 'RB-DUP-MIB', content: version('second') },
+      ],
+    });
+
+    for (const [id, own, other] of [
+      ['dup-a', 'first', 'second'],
+      ['dup-b', 'second', 'first'],
+    ] as const) {
+      const conflicts = result.files.find(f => f.id === id)?.conflicts;
+      expect(conflicts).toHaveLength(1);
+      expect(conflicts![0].kind).toBe('module');
+      expect(conflicts![0].name).toBe('rbDupLeaf');
+      expect(conflicts![0].oid).toBe('1.3.6.1.4.1.7779.1');
+      expect(conflicts![0].differences).toEqual([
+        { field: 'description', existingValue: other, newValue: own },
+      ]);
+    }
+  });
 });

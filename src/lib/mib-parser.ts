@@ -39,7 +39,7 @@ function extractMibNameFromCleaned(cleanedContent: string): string | null {
  * @param content File content to validate
  * @returns Object with isValid flag and error message if invalid
  */
-export function validateMibContent(content: string): { isValid: boolean; error?: string } {
+export function validateMibContent(content: string): { isValid: boolean; mibName?: string; error?: string } {
   // Checks run against the comment-stripped text, so a keyword that only
   // appears in a comment does not make a file look like a MIB
   const cleanedContent = removeComments(content);
@@ -76,7 +76,7 @@ export function validateMibContent(content: string): { isValid: boolean; error?:
   // nodes and shows a node count of 0, which says everything a rejection would
   // - without making a bulk upload of a standard MIB directory look broken.
 
-  return { isValid: true };
+  return { isValid: true, mibName };
 }
 
 /**
@@ -164,54 +164,69 @@ function hasBalancedQuotes(content: string): boolean {
  *   the text of a `-------- Section --------` banner in the token stream.
  */
 function removeComments(content: string): string {
-  if (!hasBalancedQuotes(content)) {
-    // Unbalanced quotes: strip comments the old way rather than treat the
-    // remainder of the file as one long string
-    return content.replace(/--[^\n]*/g, '');
-  }
+  let nextDash = content.indexOf('--');
+  if (nextDash === -1) return content;
 
-  let result = '';
+  const parts: string[] = [];
   let copiedFrom = 0;
-  let inString = false;
+  let nextQuote = content.indexOf('"');
 
-  for (let i = 0; i < content.length; i++) {
-    const code = content.charCodeAt(i);
-
-    if (inString) {
-      if (code === 34 /* " */) inString = false;
-      continue;
-    }
-
-    if (code === 34 /* " */) {
-      inString = true;
-      continue;
-    }
-
-    if (code === 45 /* - */ && content.charCodeAt(i + 1) === 45) {
-      let lineEnd = content.indexOf('\n', i);
-      if (lineEnd === -1) lineEnd = content.length;
-
-      // A run of three or more hyphens comments out the rest of the line
-      let hyphens = 2;
-      while (content.charCodeAt(i + hyphens) === 45) hyphens++;
-
-      let end = lineEnd;
-      if (hyphens === 2) {
-        // Closing pair, if there is one before the line ends
-        const closing = content.indexOf('--', i + 2);
-        if (closing !== -1 && closing < lineEnd) {
-          end = closing + 2;
-        }
+  // Jump directly between comment starts (`--`) and string boundaries (`"`)
+  // using native indexOf instead of inspecting every character in JS.
+  while (nextDash !== -1) {
+    if (nextQuote !== -1 && nextQuote < nextDash) {
+      const closeQuote = content.indexOf('"', nextQuote + 1);
+      if (closeQuote === -1) {
+        // Unbalanced quotes: strip comments the old way rather than treat the
+        // remainder of the file as one long string
+        return content.replace(/--[^\n]*/g, '');
       }
+      const afterString = closeQuote + 1;
+      nextQuote = content.indexOf('"', afterString);
+      if (nextDash < afterString) {
+        nextDash = content.indexOf('--', afterString);
+      }
+      continue;
+    }
 
-      result += content.slice(copiedFrom, i);
-      copiedFrom = end;
-      // The newline is kept when the comment ran to the end of the line
-      i = end - 1;
+    let lineEnd = content.indexOf('\n', nextDash);
+    if (lineEnd === -1) lineEnd = content.length;
+
+    // A run of three or more hyphens comments out the rest of the line
+    let hyphens = 2;
+    while (content.charCodeAt(nextDash + hyphens) === 45 /* - */) hyphens++;
+
+    let end = lineEnd;
+    if (hyphens === 2) {
+      // Closing pair, if there is one before the line ends
+      const closing = content.indexOf('--', nextDash + 2);
+      if (closing !== -1 && closing < lineEnd) {
+        end = closing + 2;
+      }
+    }
+
+    parts.push(content.slice(copiedFrom, nextDash));
+    copiedFrom = end;
+    // The newline is kept when the comment ran to the end of the line
+    nextDash = content.indexOf('--', end);
+    if (nextQuote !== -1 && nextQuote < end) {
+      nextQuote = content.indexOf('"', end);
     }
   }
 
-  return copiedFrom === 0 ? content : result + content.slice(copiedFrom);
+  // Verify any remaining quotes after the last comment are balanced too,
+  // preserving the unbalanced-quote fallback behavior.
+  while (nextQuote !== -1) {
+    const closeQuote = content.indexOf('"', nextQuote + 1);
+    if (closeQuote === -1) {
+      return content.replace(/--[^\n]*/g, '');
+    }
+    nextQuote = content.indexOf('"', closeQuote + 1);
+  }
+
+  if (copiedFrom === 0) return content;
+  parts.push(content.slice(copiedFrom));
+  return parts.join('');
 }
 
 /**
@@ -270,36 +285,47 @@ function blankMacroDefinitions(content: string): string {
  * @returns Text of the same length with string contents replaced by spaces
  */
 function maskStringLiterals(content: string): string {
-  // Unbalanced quotes: masking would blank the rest of the file
-  if (!hasBalancedQuotes(content)) return content;
+  let pos = content.indexOf('"');
+  if (pos === -1) return content;
 
-  let result = '';
+  const parts: string[] = [];
   let copiedFrom = 0;
-  let stringStart = -1;
 
-  for (let i = 0; i < content.length; i++) {
-    if (content.charCodeAt(i) !== 34 /* " */) continue;
-
-    if (stringStart === -1) {
-      stringStart = i;
-      continue;
+  while (pos !== -1) {
+    const close = content.indexOf('"', pos + 1);
+    if (close === -1) {
+      // Unbalanced quotes: masking would blank the rest of the file
+      return content;
     }
 
-    // Closing quote: copy up to and including the opening one, then blank the
-    // body, leaving its newlines where they are
-    result += content.slice(copiedFrom, stringStart + 1);
-    result += blankText(content.slice(stringStart + 1, i));
-    copiedFrom = i;
-    stringStart = -1;
+    // Copy up to and including the opening quote, then blank the body while
+    // preserving newlines at their original offsets
+    parts.push(content.slice(copiedFrom, pos + 1));
+
+    let cur = pos + 1;
+    let nl = content.indexOf('\n', cur);
+    while (nl !== -1 && nl < close) {
+      if (nl > cur) parts.push(spaces(nl - cur));
+      parts.push('\n');
+      cur = nl + 1;
+      nl = content.indexOf('\n', cur);
+    }
+    if (cur < close) {
+      parts.push(spaces(close - cur));
+    }
+
+    copiedFrom = close;
+    pos = content.indexOf('"', close + 1);
   }
 
-  return copiedFrom === 0 ? content : result + content.slice(copiedFrom);
+  parts.push(content.slice(copiedFrom));
+  return parts.join('');
 }
 
 // Spaces to blank text with, grown as needed. Blanking a megabyte of
 // descriptions a character at a time through a regex is most of what masking
 // would otherwise cost.
-let spacePad = ' '.repeat(256);
+let spacePad = ' '.repeat(1024);
 
 function spaces(length: number): string {
   while (spacePad.length < length) spacePad += spacePad;
@@ -360,104 +386,61 @@ function containsKeyword(content: string, keyword: RegExp): boolean {
 }
 
 // Keyword pre-checks (kept non-global so `test` has no lastIndex state)
-const HAS_MODULE_IDENTITY = /MODULE-IDENTITY/i;
-const HAS_OBJECT_IDENTITY = /OBJECT-IDENTITY/i;
-const HAS_NOTIFICATION_TYPE = /NOTIFICATION-TYPE/i;
-const HAS_MODULE_COMPLIANCE = /MODULE-COMPLIANCE/i;
-const HAS_OBJECT_GROUP = /OBJECT-GROUP/i;
-const HAS_NOTIFICATION_GROUP = /NOTIFICATION-GROUP/i;
 const HAS_TEXTUAL_CONVENTION = /TEXTUAL-CONVENTION/i;
 const HAS_TRAP_TYPE = /TRAP-TYPE/i;
 
+const HEADER_NAME_PREFIX = /^[ \t]*([A-Za-z][\w-]*)[ \t]+$/;
+
 /**
- * Extract OBJECT-TYPE definitions
+ * Extract OBJECT-TYPE definitions using the pre-masked text (where comments,
+ * IMPORTS, MACRO bodies, and string literals are already blanked at matching
+ * offsets) so we can jump straight to each header and its `::= { ... }`.
  */
-function extractObjectTypes(content: string): Array<{ text: string; start: number; end: number }> {
-  const objectTypes: Array<{ text: string; start: number; end: number }> = [];
+function extractObjectTypes(
+  content: string,
+  masked: string
+): Array<{ name: string; text: string; masked: string }> {
+  const objectTypes: Array<{ name: string; text: string; masked: string }> = [];
+  const keywordRe = /\bOBJECT-TYPE\b/gi;
+  let match: RegExpExecArray | null;
 
-  // OBJECT-TYPE blocks can contain nested braces (e.g., INDEX { ifIndex })
-  // We need to carefully track braces to handle nested structures.
-  // Braces inside a quoted string are not syntax - a DESCRIPTION reading
-  // "set to { 1 } to enable" is common, and a lone brace in one would
-  // otherwise leave the block open and swallow every definition after it.
-  const trackStrings = hasBalancedQuotes(content);
-  const lines = content.split('\n');
-  let currentBlock = '';
-  let blockStart = 0;
-  let lineStart = 0;
-  let inObjectType = false;
-  let sawAssignment = false;
-  let braceOpened = false;
-  let braceDepth = 0;
-  let inString = false;
+  while ((match = keywordRe.exec(masked)) !== null) {
+    const lineStart = masked.lastIndexOf('\n', match.index - 1) + 1;
+    const nameMatch = HEADER_NAME_PREFIX.exec(masked.slice(lineStart, match.index));
+    if (!nameMatch) continue;
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
+    // Jump straight to the `::=` OID assignment. Clauses before it (such as
+    // `INDEX { ... }` or inline enum braces) cannot contain `::=` in masked text.
+    const assignIdx = masked.indexOf('::=', match.index + match[0].length);
+    if (assignIdx === -1) break;
 
-    // Check for start of new OBJECT-TYPE (only when not already in one, and
-    // not in the middle of a string literal)
-    if (!inObjectType && !inString && /^[ \t]*[A-Za-z][\w-]*[ \t]+OBJECT-TYPE/i.test(line)) {
-      inObjectType = true;
-      sawAssignment = false;
-      braceOpened = false;
-      braceDepth = 0;
-      currentBlock = line + '\n';
-      blockStart = lineStart;
-    } else if (inObjectType) {
-      currentBlock += line + '\n';
-    }
+    const openBrace = masked.indexOf('{', assignIdx + 3);
+    if (openBrace === -1) break;
 
-    // Walk the line once, tracking string state and - inside a block - the
-    // brace depth and the ::= assignment
-    // (charCodeAt instead of iterating the string: this runs over every line
-    // of every file)
-    for (let c = 0; c < line.length; c++) {
-      const code = line.charCodeAt(c);
-
-      if (trackStrings) {
-        if (inString) {
-          if (code === 34 /* " */) inString = false;
-          continue;
-        }
-        if (code === 34 /* " */) {
-          inString = true;
-          continue;
-        }
-      }
-
-      if (!inObjectType) continue;
-
+    let braceDepth = 1;
+    let closeBrace = -1;
+    for (let i = openBrace + 1; i < masked.length; i++) {
+      const code = masked.charCodeAt(i);
       if (code === 123 /* { */) {
         braceDepth++;
-        if (sawAssignment) braceOpened = true;
       } else if (code === 125 /* } */) {
         braceDepth--;
-      } else if (
-        code === 58 /* : */ &&
-        line.charCodeAt(c + 1) === 58 &&
-        line.charCodeAt(c + 2) === 61 /* = */
-      ) {
-        // ::= - the OID assignment. Its brace may be on a later line, so the
-        // block only ends once that brace has opened and closed again.
-        sawAssignment = true;
-        c += 2;
+        if (braceDepth === 0) {
+          closeBrace = i;
+          break;
+        }
       }
     }
+    if (closeBrace === -1) break;
 
-    // If the assignment's braces are balanced again, we're done
-    if (inObjectType && sawAssignment && braceOpened && braceDepth === 0) {
-      objectTypes.push({
-        text: currentBlock,
-        start: blockStart,
-        end: lineStart + line.length + 1,
-      });
-      inObjectType = false;
-      currentBlock = '';
-      sawAssignment = false;
-      braceOpened = false;
-    }
+    const end = closeBrace + 1;
+    objectTypes.push({
+      name: nameMatch[1],
+      text: content.slice(lineStart, end),
+      masked: masked.slice(lineStart, end),
+    });
 
-    lineStart += line.length + 1;
+    keywordRe.lastIndex = end;
   }
 
   return objectTypes;
@@ -830,11 +813,6 @@ export function parseMibModule(content: string, fileName?: string): import('../t
   // Extract IMPORTS before removing IMPORTS block
   const imports = extractImports(cleanedContent);
 
-  // Convert Map<identifier, sourceMib> to Map<identifier, sourceMib> for ParsedModule
-  const importsMap = new Map(
-    Array.from(imports.entries()).map(([identifier, sourceMib]) => [identifier, sourceMib])
-  );
-
   // Remove IMPORTS block to prevent parsing interference
   const cleanedWithoutImports = removeImportsClause(cleanedContent);
 
@@ -842,48 +820,44 @@ export function parseMibModule(content: string, fileName?: string): import('../t
   // the macro definitions and the contents of string literals blanked out
   const masked = maskStringLiterals(blankMacroDefinitions(cleanedWithoutImports));
 
-  // Extract OID assignments (OBJECT IDENTIFIER, MODULE-IDENTITY, OBJECT-IDENTITY)
-  // Pass empty map to prevent OID resolution
+  // Extract OID assignments (OBJECT IDENTIFIER, MODULE-IDENTITY, OBJECT-IDENTITY, etc.)
   const oidAssignments = extractOidAssignmentsRaw(cleanedWithoutImports, masked);
 
-  // Extract OBJECT-TYPE definitions
-  const objectTypes = extractObjectTypes(cleanedWithoutImports);
-
+  // Extract OBJECT-TYPE definitions using the pre-masked text
+  const objectTypes = extractObjectTypes(cleanedWithoutImports, masked);
 
   const objects: import('../types/mib').RawMibObject[] = [];
 
   // Add OID assignments (OBJECT IDENTIFIER, MODULE-IDENTITY, OBJECT-IDENTITY, NOTIFICATION-TYPE)
-  oidAssignments.forEach(({ name, parent, subids, description, type, status, variables }) => {
+  for (let i = 0; i < oidAssignments.length; i++) {
+    const a = oidAssignments[i];
     objects.push({
-      name,
-      parentName: parent,
-      subid: subids.length === 1 ? subids[0] : subids,
-      type: type || 'OBJECT IDENTIFIER',
-      description,
-      status,
-      variables,
+      name: a.name,
+      parentName: a.parent,
+      subid: a.subids.length === 1 ? a.subids[0] : a.subids,
+      type: a.type || 'OBJECT IDENTIFIER',
+      description: a.description,
+      status: a.status,
+      variables: a.variables,
       fileName,
     });
-  });
+  }
 
   // Add OBJECT-TYPEs
-  objectTypes.forEach(block => {
-    const parsed = parseObjectTypeRaw(block.text, masked.slice(block.start, block.end));
+  for (let i = 0; i < objectTypes.length; i++) {
+    const block = objectTypes[i];
+    const parsed = parseObjectTypeRaw(block.name, block.text, block.masked, fileName);
     if (parsed) {
-      objects.push({
-        ...parsed,
-        fileName,
-      });
+      objects.push(parsed);
     }
-  });
+  }
 
   // Add SMIv1 TRAP-TYPEs
-  extractTrapTypes(cleanedWithoutImports, masked).forEach(trap => {
-    objects.push({
-      ...trap,
-      fileName,
-    });
-  });
+  const traps = extractTrapTypes(cleanedWithoutImports, masked);
+  for (let i = 0; i < traps.length; i++) {
+    traps[i].fileName = fileName;
+    objects.push(traps[i]);
+  }
 
   // Extract TEXTUAL-CONVENTIONs
   const textualConventions = extractTextualConventions(cleanedWithoutImports, masked);
@@ -891,10 +865,30 @@ export function parseMibModule(content: string, fileName?: string): import('../t
   return {
     moduleName: mibName,
     fileName: fileName || '',
-    imports: importsMap,
+    imports,
     objects,
     textualConventions: textualConventions.length > 0 ? textualConventions : undefined,
   };
+}
+
+const PARENT_NAMED_RE = /^([A-Za-z][\w-]*)\(\d+\)$/;
+const SUBID_NAMED_RE = /^[\w-]+\((\d+)\)$/;
+const PLAIN_DIGITS_RE = /^\d+$/;
+
+function isWhitespaceCode(code: number): boolean {
+  return (
+    code === 32 ||
+    (code >= 9 && code <= 13) ||
+    code === 0x00a0 ||
+    code === 0xfeff ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0x1680
+  );
 }
 
 /**
@@ -903,12 +897,18 @@ export function parseMibModule(content: string, fileName?: string): import('../t
  * @returns { parent: string, subids: number[] } or null if parsing fails
  */
 function parseOidBlock(blockContent: string): { parent: string; subids: number[] } | null {
-  // Remove braces and trim
-  const inner = blockContent.replace(/^\s*\{\s*|\s*\}\s*$/g, '').trim();
-  if (!inner) return null;
+  // Trim using String.prototype.trim() so all \s whitespace (including NBSP
+  // U+00A0 from copy-pasted vendor MIBs) is stripped consistently with /\s+/.
+  const trimmed = blockContent.trim();
+  if (trimmed.length === 0) return null;
+
+  const start = trimmed.charCodeAt(0) === 123 /* { */ ? 1 : 0;
+  const end = trimmed.charCodeAt(trimmed.length - 1) === 125 /* } */ ? trimmed.length - 1 : trimmed.length;
+  const cleaned = trimmed.slice(start, end).trim();
+  if (cleaned.length === 0) return null;
 
   // Split by whitespace (handling multiline)
-  const parts = inner.split(/\s+/).filter(p => p.length > 0);
+  const parts = cleaned.split(/\s+/);
   if (parts.length < 2) return null;
 
   // The first element names the node the rest hangs off, and it may be written
@@ -916,19 +916,25 @@ function parseOidBlock(blockContent: string): { parent: string; subids: number[]
   // themselves with `::= { iso(1) std(0) iso8802(8802) ... }`. Taking that
   // whole spelling as the name looks for a node called "iso(1)", which nothing
   // defines, and the module's entire subtree goes with it.
-  const parentNamed = parts[0].match(/^([A-Za-z][\w-]*)\(\d+\)$/);
-  const parent = parentNamed ? parentNamed[1] : parts[0];
+  const firstPart = parts[0];
+  let parent = firstPart;
+  if (firstPart.indexOf('(') !== -1) {
+    const parentNamed = PARENT_NAMED_RE.exec(firstPart);
+    if (parentNamed) parent = parentNamed[1];
+  }
+
   const subids: number[] = [];
 
   // Process remaining parts
   for (let i = 1; i < parts.length; i++) {
     const part = parts[i];
-
-    // Check for named number format: name(number)
-    const namedMatch = part.match(/^[\w\-]+\((\d+)\)$/);
-    if (namedMatch) {
-      subids.push(parseInt(namedMatch[1], 10));
-    } else if (/^\d+$/.test(part)) {
+    if (part.indexOf('(') !== -1) {
+      // Check for named number format: name(number)
+      const namedMatch = SUBID_NAMED_RE.exec(part);
+      if (namedMatch) {
+        subids.push(parseInt(namedMatch[1], 10));
+      }
+    } else if (PLAIN_DIGITS_RE.test(part)) {
       // Plain number
       subids.push(parseInt(part, 10));
     }
@@ -938,6 +944,99 @@ function parseOidBlock(blockContent: string): { parent: string; subids: number[]
   if (subids.length === 0) return null;
   return { parent, subids };
 }
+
+function isIdentChar(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    (code >= 48 && code <= 57) || // 0-9
+    code === 95 || // _
+    code === 45 // -
+  );
+}
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+/**
+ * Walk backward from `keywordIndex` across whitespace to read the preceding
+ * ASN.1 identifier. When `requireLineStart` is true, only spaces/tabs may
+ * precede the identifier on its line (equivalent to `^[ \t]*([A-Za-z][\w-]*)\s+`).
+ */
+function readPrecedingIdentifier(
+  text: string,
+  keywordIndex: number,
+  requireLineStart: boolean
+): { name: string; start: number } | null {
+  let end = keywordIndex;
+  while (end > 0 && isWhitespaceCode(text.charCodeAt(end - 1))) {
+    end--;
+  }
+  // At least one whitespace character must separate the name from the keyword
+  if (end === keywordIndex || end === 0) return null;
+
+  let start = end;
+  while (start > 0 && isIdentChar(text.charCodeAt(start - 1))) {
+    start--;
+  }
+  if (start === end || !isAsciiLetter(text.charCodeAt(start))) return null;
+
+  if (requireLineStart) {
+    let linePos = start;
+    while (linePos > 0) {
+      const code = text.charCodeAt(linePos - 1);
+      if (code === 32 || code === 9) {
+        linePos--;
+      } else if (code === 10 || code === 13) {
+        break;
+      } else {
+        return null;
+      }
+    }
+    return { name: text.slice(start, end), start: linePos };
+  }
+
+  return { name: text.slice(start, end), start };
+}
+
+/**
+ * Locate the first `::= { ... }` assignment starting at or after `fromIndex`
+ * in `masked`, returning the `{ ... }` text and the end offset past `}`.
+ */
+function findNextOidAssignment(
+  masked: string,
+  fromIndex: number
+): { oidBlock: string; end: number } | null {
+  let pos = fromIndex;
+  while (pos < masked.length) {
+    const assignIdx = masked.indexOf('::=', pos);
+    if (assignIdx === -1) return null;
+
+    let bracePos = assignIdx + 3;
+    while (bracePos < masked.length && isWhitespaceCode(masked.charCodeAt(bracePos))) {
+      bracePos++;
+    }
+
+    if (bracePos < masked.length && masked.charCodeAt(bracePos) === 123 /* { */) {
+      const closeBrace = masked.indexOf('}', bracePos + 1);
+      if (closeBrace === -1) return null;
+      return {
+        oidBlock: masked.slice(bracePos, closeBrace + 1),
+        end: closeBrace + 1,
+      };
+    }
+
+    pos = assignIdx + 3;
+  }
+  return null;
+}
+
+const DESCRIPTION_RE = /DESCRIPTION\s+"([^"]*)"/i;
+const STATUS_RE = /STATUS\s+([\w-]+)/i;
+const OBJECTS_RE = /\bOBJECTS\s*\{([^}]*)\}/i;
+const ACCESS_RE = /(?:ACCESS|MAX-ACCESS)\s+([\w-]+)/i;
+const OID_ASSIGN_RE = /::=\s*(\{[^}]+\})/;
 
 /**
  * Extract OID assignments in raw format (without resolution)
@@ -949,199 +1048,102 @@ function extractOidAssignmentsRaw(
 ): Array<{ name: string; parent: string; subids: number[]; description?: string; type?: string; status?: string; variables?: string[] }> {
   const assignments: Array<{ name: string; parent: string; subids: number[]; description?: string; type?: string; status?: string; variables?: string[] }> = [];
 
-  // Every pattern below runs against `masked`, where the contents of string
-  // literals are blanked out, so a definition quoted inside a DESCRIPTION is
-  // not read as one. The two are the same length, so a match maps back to the
-  // real text by index - which is how the DESCRIPTION of a real definition is
-  // still read.
-  const slice = (match: RegExpExecArray): string =>
-    content.slice(match.index, match.index + match[0].length);
-
-  // Skip whole-file scans for constructs this module does not use at all
-  const hasModuleIdentity = containsKeyword(masked, HAS_MODULE_IDENTITY);
-  const hasObjectIdentity = containsKeyword(masked, HAS_OBJECT_IDENTITY);
-  const hasNotificationType = containsKeyword(masked, HAS_NOTIFICATION_TYPE);
-  const hasModuleCompliance = containsKeyword(masked, HAS_MODULE_COMPLIANCE);
-  const hasObjectGroup = containsKeyword(masked, HAS_OBJECT_GROUP);
-  const hasNotificationGroup = containsKeyword(masked, HAS_NOTIFICATION_GROUP);
+  // Every scan below starts with a literal keyword on `masked` (so the regex
+  // engine can skip directly via literal prefix search instead of testing
+  // every identifier in the file), then reads the preceding identifier and
+  // maps the matched range back to `content` by offset for DESCRIPTION text.
 
   // Pattern 1: identifier OBJECT IDENTIFIER ::= { ... }
-  // Now supports both simple and named number formats
-  const pattern1 = /([A-Za-z][\w-]*)\s+OBJECT\s+IDENTIFIER\s*::=\s*(\{[^}]+\})/gi;
+  // Supports both simple and named number formats
+  const pattern1 = /\bOBJECT\s+IDENTIFIER\s*::=\s*(\{[^}]+\})/gi;
+  let match: RegExpExecArray | null;
 
-  let match;
   while ((match = pattern1.exec(masked)) !== null) {
-    const name = match[1];
-    if (name === 'IMPORTS') continue;
+    const ident = readPrecedingIdentifier(masked, match.index, false);
+    if (!ident || ident.name === 'IMPORTS') continue;
 
-    const parsed = parseOidBlock(match[2]);
+    const parsed = parseOidBlock(match[1]);
     if (!parsed) continue;
 
     assignments.push({
-      name,
+      name: ident.name,
       parent: parsed.parent,
       subids: parsed.subids,
       type: 'OBJECT IDENTIFIER',
     });
   }
 
-  // Pattern 2: identifier MODULE-IDENTITY ... ::= { ... }
-  const pattern2 = /^[ \t]*([A-Za-z][\w-]*)\s+MODULE-IDENTITY[\s\S]*?::=\s*(\{[^}]+\})/gim;
+  // Patterns 2-7: keyword-anchored block definitions (`<name> <KEYWORD> ... ::= { ... }`)
+  const blockConstructs: Array<{
+    keyword: RegExp;
+    type: string;
+    includeStatus: boolean;
+    includeObjects: boolean;
+  }> = [
+    { keyword: /\bMODULE-IDENTITY\b/gi, type: 'MODULE-IDENTITY', includeStatus: false, includeObjects: false },
+    { keyword: /\bOBJECT-IDENTITY\b/gi, type: 'OBJECT-IDENTITY', includeStatus: false, includeObjects: false },
+    { keyword: /\bNOTIFICATION-TYPE\b/gi, type: 'NOTIFICATION-TYPE', includeStatus: true, includeObjects: true },
+    { keyword: /\bMODULE-COMPLIANCE\b/gi, type: 'MODULE-COMPLIANCE', includeStatus: true, includeObjects: false },
+    { keyword: /\bOBJECT-GROUP\b/gi, type: 'OBJECT-GROUP', includeStatus: true, includeObjects: false },
+    { keyword: /\bNOTIFICATION-GROUP\b/gi, type: 'NOTIFICATION-GROUP', includeStatus: true, includeObjects: false },
+  ];
 
-  while (hasModuleIdentity && (match = pattern2.exec(masked)) !== null) {
-    const name = match[1];
-    if (name === 'IMPORTS') continue;
+  for (let c = 0; c < blockConstructs.length; c++) {
+    const { keyword, type, includeStatus, includeObjects } = blockConstructs[c];
 
-    const parsed = parseOidBlock(match[2]);
-    if (!parsed) continue;
+    while ((match = keyword.exec(masked)) !== null) {
+      const ident = readPrecedingIdentifier(masked, match.index, true);
+      if (!ident || ident.name === 'IMPORTS') continue;
 
-    const fullMatch = slice(match);
-    const descMatch = fullMatch.match(/DESCRIPTION\s+"([\s\S]*?)"/i);
-    const description = descMatch ? descMatch[1].trim().replace(/\s+/g, ' ') : '';
+      const found = findNextOidAssignment(masked, match.index + match[0].length);
+      if (!found) break;
 
-    assignments.push({
-      name,
-      parent: parsed.parent,
-      subids: parsed.subids,
-      description,
-      type: 'MODULE-IDENTITY',
-    });
-  }
+      keyword.lastIndex = found.end;
 
-  // Pattern 3: identifier OBJECT-IDENTITY ... ::= { ... }
-  const pattern3 = /^[ \t]*([A-Za-z][\w-]*)\s+OBJECT-IDENTITY[\s\S]*?::=\s*(\{[^}]+\})/gim;
+      const parsed = parseOidBlock(found.oidBlock);
+      if (!parsed) continue;
 
-  while (hasObjectIdentity && (match = pattern3.exec(masked)) !== null) {
-    const name = match[1];
-    if (name === 'IMPORTS') continue;
+      const fullMatch = content.slice(ident.start, found.end);
+      const descMatch = DESCRIPTION_RE.exec(fullMatch);
+      const description = descMatch ? descMatch[1].trim().replace(/\s+/g, ' ') : '';
 
-    const parsed = parseOidBlock(match[2]);
-    if (!parsed) continue;
+      if (includeStatus) {
+        const maskedMatch = masked.slice(ident.start, found.end);
+        const statusMatch = STATUS_RE.exec(maskedMatch);
+        const status = statusMatch ? statusMatch[1].trim() : '';
 
-    const fullMatch = slice(match);
-    const descMatch = fullMatch.match(/DESCRIPTION\s+"([\s\S]*?)"/i);
-    const description = descMatch ? descMatch[1].trim().replace(/\s+/g, ' ') : '';
-
-    assignments.push({
-      name,
-      parent: parsed.parent,
-      subids: parsed.subids,
-      description,
-      type: 'OBJECT-IDENTITY',
-    });
-  }
-
-  // Pattern 4: identifier NOTIFICATION-TYPE ... ::= { ... }
-  const pattern4 = /^[ \t]*([A-Za-z][\w-]*)\s+NOTIFICATION-TYPE[\s\S]*?::=\s*(\{[^}]+\})/gim;
-
-  while (hasNotificationType && (match = pattern4.exec(masked)) !== null) {
-    const name = match[1];
-    if (name === 'IMPORTS') continue;
-
-    const parsed = parseOidBlock(match[2]);
-    if (!parsed) continue;
-
-    const fullMatch = slice(match);
-    const descMatch = fullMatch.match(/DESCRIPTION\s+"([\s\S]*?)"/i);
-    const description = descMatch ? descMatch[1].trim().replace(/\s+/g, ' ') : '';
-
-    // Extract STATUS
-    const statusMatch = fullMatch.match(/STATUS\s+([\w\-]+)/i);
-    const status = statusMatch ? statusMatch[1].trim() : '';
-
-    // The OBJECTS clause lists the varbinds the notification carries
-    const variables = parseNameList(fullMatch.match(/\bOBJECTS\s*\{([^}]*)\}/i)?.[1]);
-
-    assignments.push({
-      name,
-      parent: parsed.parent,
-      subids: parsed.subids,
-      description,
-      type: 'NOTIFICATION-TYPE',
-      status,
-      variables,
-    });
-  }
-
-  // Pattern 5: identifier MODULE-COMPLIANCE ... ::= { ... }
-  const pattern5 = /^[ \t]*([A-Za-z][\w-]*)\s+MODULE-COMPLIANCE[\s\S]*?::=\s*(\{[^}]+\})/gim;
-
-  while (hasModuleCompliance && (match = pattern5.exec(masked)) !== null) {
-    const name = match[1];
-    if (name === 'IMPORTS') continue;
-
-    const parsed = parseOidBlock(match[2]);
-    if (!parsed) continue;
-
-    const fullMatch = slice(match);
-    const descMatch = fullMatch.match(/DESCRIPTION\s+"([\s\S]*?)"/i);
-    const description = descMatch ? descMatch[1].trim().replace(/\s+/g, ' ') : '';
-
-    const statusMatch = fullMatch.match(/STATUS\s+([\w\-]+)/i);
-    const status = statusMatch ? statusMatch[1].trim() : '';
-
-    assignments.push({
-      name,
-      parent: parsed.parent,
-      subids: parsed.subids,
-      description,
-      type: 'MODULE-COMPLIANCE',
-      status,
-    });
-  }
-
-  // Pattern 6: identifier OBJECT-GROUP ... ::= { ... }
-  const pattern6 = /^[ \t]*([A-Za-z][\w-]*)\s+OBJECT-GROUP[\s\S]*?::=\s*(\{[^}]+\})/gim;
-
-  while (hasObjectGroup && (match = pattern6.exec(masked)) !== null) {
-    const name = match[1];
-    if (name === 'IMPORTS') continue;
-
-    const parsed = parseOidBlock(match[2]);
-    if (!parsed) continue;
-
-    const fullMatch = slice(match);
-    const descMatch = fullMatch.match(/DESCRIPTION\s+"([\s\S]*?)"/i);
-    const description = descMatch ? descMatch[1].trim().replace(/\s+/g, ' ') : '';
-
-    const statusMatch = fullMatch.match(/STATUS\s+([\w\-]+)/i);
-    const status = statusMatch ? statusMatch[1].trim() : '';
-
-    assignments.push({
-      name,
-      parent: parsed.parent,
-      subids: parsed.subids,
-      description,
-      type: 'OBJECT-GROUP',
-      status,
-    });
-  }
-
-  // Pattern 7: identifier NOTIFICATION-GROUP ... ::= { ... }
-  const pattern7 = /^[ \t]*([A-Za-z][\w-]*)\s+NOTIFICATION-GROUP[\s\S]*?::=\s*(\{[^}]+\})/gim;
-
-  while (hasNotificationGroup && (match = pattern7.exec(masked)) !== null) {
-    const name = match[1];
-    if (name === 'IMPORTS') continue;
-
-    const parsed = parseOidBlock(match[2]);
-    if (!parsed) continue;
-
-    const fullMatch = slice(match);
-    const descMatch = fullMatch.match(/DESCRIPTION\s+"([\s\S]*?)"/i);
-    const description = descMatch ? descMatch[1].trim().replace(/\s+/g, ' ') : '';
-
-    const statusMatch = fullMatch.match(/STATUS\s+([\w\-]+)/i);
-    const status = statusMatch ? statusMatch[1].trim() : '';
-
-    assignments.push({
-      name,
-      parent: parsed.parent,
-      subids: parsed.subids,
-      description,
-      type: 'NOTIFICATION-GROUP',
-      status,
-    });
+        if (includeObjects) {
+          // The OBJECTS clause lists the varbinds the notification carries
+          const variables = parseNameList(OBJECTS_RE.exec(maskedMatch)?.[1]);
+          assignments.push({
+            name: ident.name,
+            parent: parsed.parent,
+            subids: parsed.subids,
+            description,
+            type,
+            status,
+            variables,
+          });
+        } else {
+          assignments.push({
+            name: ident.name,
+            parent: parsed.parent,
+            subids: parsed.subids,
+            description,
+            type,
+            status,
+          });
+        }
+      } else {
+        assignments.push({
+          name: ident.name,
+          parent: parsed.parent,
+          subids: parsed.subids,
+          description,
+          type,
+        });
+      }
+    }
   }
 
   return assignments;
@@ -1260,9 +1262,7 @@ function extractTrapTypes(
     if (!enterpriseMatch) continue; // Nothing to hang the trap off
 
     // The clause text is masked, so the DESCRIPTION is read from the real one
-    const descMatch = content
-      .slice(index, index + clauses.length)
-      .match(/DESCRIPTION\s+"([\s\S]*?)"/i);
+    const descMatch = DESCRIPTION_RE.exec(content.slice(index, index + clauses.length));
     const statusMatch = clauses.match(/\bSTATUS\s+([\w\-]+)/i);
 
     traps.push({
@@ -1285,38 +1285,37 @@ function extractTrapTypes(
  * Returns parent name and SubID as-is
  */
 function parseObjectTypeRaw(
+  name: string,
   content: string,
-  masked: string
+  masked: string,
+  fileName?: string
 ): import('../types/mib').RawMibObject | null {
   // Every clause but the DESCRIPTION is read from `masked`, the same block with
   // the string literals blanked out. A description is free to quote an example
   // - IF-MIB explains `ifTestType` with `noTest OBJECT IDENTIFIER ::= { 0 0 }`
   // in the middle of a sentence - and that example sits before the real
   // assignment, so the object took the example's parent as its own.
-  const nameMatch = masked.match(/^[ \t]*([A-Za-z][\w-]*)\s+OBJECT-TYPE/);
-  if (!nameMatch) return null;
-  const name = nameMatch[1];
 
   // Extract SYNTAX. Kept whole - an enumeration or a size constraint is part
   // of the type, and the details panel reads the values back out of it.
   const syntax = extractSyntaxClause(masked);
 
   // Extract ACCESS or MAX-ACCESS
-  const accessMatch = masked.match(/(?:ACCESS|MAX-ACCESS)\s+([\w\-]+)/i);
+  const accessMatch = ACCESS_RE.exec(masked);
   const access = accessMatch ? accessMatch[1].trim() : '';
 
   // Extract STATUS
-  const statusMatch = masked.match(/STATUS\s+([\w\-]+)/i);
+  const statusMatch = STATUS_RE.exec(masked);
   const status = statusMatch ? statusMatch[1].trim() : '';
 
   // Extract DESCRIPTION
-  const descMatch = content.match(/DESCRIPTION\s+"([\s\S]*?)"/i);
+  const descMatch = DESCRIPTION_RE.exec(content);
   const description = descMatch ? descMatch[1].trim().replace(/\s+/g, ' ') : '';
 
   // Extract OID assignment (parent name and SubID only, no resolution).
   // Shared with every other construct, so an OBJECT-TYPE may be written
   // `::= { foo bar(1) }` or anchored at `iso(1)` like the rest of them.
-  const oidMatch = masked.match(/::=\s*(\{[^}]+\})/);
+  const oidMatch = OID_ASSIGN_RE.exec(masked);
   if (!oidMatch) return null;
 
   const parsed = parseOidBlock(oidMatch[1]);
@@ -1331,5 +1330,6 @@ function parseObjectTypeRaw(
     access,
     status,
     description,
+    fileName,
   };
 }

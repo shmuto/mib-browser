@@ -3,10 +3,11 @@
  */
 
 import { useState, useEffect, useCallback } from 'react';
-import type { StoredMibData, StorageInfo, UploadResult, MibNode, TextualConvention } from '../types/mib';
+import type { StoredMibData, StorageInfo, UploadResult, MibNode, MibConflict, TextualConvention } from '../types/mib';
 import {
   getAllMibs,
   getMibByFileName,
+  getMibsByFileNames,
   countMibs,
   saveMib,
   saveMibs,
@@ -19,13 +20,64 @@ import {
   clearMergedTree,
 } from '../lib/indexeddb';
 import { generateId } from '../lib/storage';
-import { parseMibModule, validateMibContent } from '../lib/mib-parser';
-import { requestRebuild, noteParsedModule } from '../lib/rebuild-client';
-import type { RebuildResult } from '../lib/rebuild';
+import { validateMibContent } from '../lib/mib-parser';
+import { requestRebuild, invalidateCachedMibs } from '../lib/rebuild-client';
+import type { RebuildFileResult, RebuildResult } from '../lib/rebuild';
 
 interface UseMibStorageOptions {
   onNotification?: (type: 'error' | 'warning' | 'success' | 'info', title: string, details?: string[]) => void;
 }
+
+function stringArraysEqual(a: string[] | undefined, b: string[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function conflictsEqual(a: MibConflict[] | undefined, b: MibConflict[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const ca = a[i];
+    const cb = b[i];
+    if (
+      ca.kind !== cb.kind ||
+      ca.oid !== cb.oid ||
+      ca.name !== cb.name ||
+      ca.existingFile !== cb.existingFile ||
+      ca.newFile !== cb.newFile ||
+      ca.differences.length !== cb.differences.length
+    ) {
+      return false;
+    }
+    for (let j = 0; j < ca.differences.length; j++) {
+      const da = ca.differences[j];
+      const db = cb.differences[j];
+      if (
+        da.field !== db.field ||
+        da.existingValue !== db.existingValue ||
+        da.newValue !== db.newValue
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function hasFileBookkeepingChanged(mib: StoredMibData, file: RebuildFileResult): boolean {
+  return (
+    mib.nodeCount !== file.nodeCount ||
+    mib.error !== file.error ||
+    !stringArraysEqual(mib.missingDependencies, file.missingDependencies) ||
+    !conflictsEqual(mib.conflicts, file.conflicts)
+  );
+}
+
+const FILE_READ_CONCURRENCY = 16;
 
 export function useMibStorage(options: UseMibStorageOptions = {}) {
   const { onNotification } = options;
@@ -108,16 +160,20 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
   const rebuildAllTrees = useCallback(async (): Promise<void> => {
     const allMibs = await getAllMibs();
     const mibsById = new Map(allMibs.map(mib => [mib.id, mib]));
+    const changedIds = new Set<string>();
 
     // Apply what the rebuild worked out to the records, and show the result
     const applyResult = (result: RebuildResult) => {
       for (const file of result.files) {
         const mib = mibsById.get(file.id);
         if (!mib) continue;
-        mib.nodeCount = file.nodeCount;
-        mib.conflicts = file.conflicts;
-        mib.error = file.error;
-        mib.missingDependencies = file.missingDependencies;
+        if (hasFileBookkeepingChanged(mib, file)) {
+          changedIds.add(file.id);
+          mib.nodeCount = file.nodeCount;
+          mib.conflicts = file.conflicts;
+          mib.error = file.error;
+          mib.missingDependencies = file.missingDependencies;
+        }
       }
 
       publishState(allMibs, result.tree, result.textualConventions);
@@ -125,11 +181,17 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
 
     const result = await requestRebuild(allMibs, applyResult);
 
-    // Persist the bookkeeping (the worker has already written the tree)
-    const changed = result.files
-      .map(file => mibsById.get(file.id))
-      .filter((mib): mib is StoredMibData => mib !== undefined);
-    await saveMibs(changed);
+    // Persist only records whose bookkeeping actually changed (the worker has
+    // already written the tree). Avoids rewriting megabytes of unchanged MIB
+    // content on the main thread after adding or removing a single file.
+    if (changedIds.size > 0) {
+      const changed: StoredMibData[] = [];
+      for (const id of changedIds) {
+        const mib = mibsById.get(id);
+        if (mib) changed.push(mib);
+      }
+      await saveMibs(changed);
+    }
 
     // Notify about files whose definitions could not all be placed. They are
     // in the tree, just not whole, so this is separate from the exclusions below.
@@ -157,12 +219,12 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
     }
   }, [onNotification, publishState]);
 
-  // Upload MIB file (using 3-pass approach)
+  // Upload a single MIB file (using 3-pass approach in the worker)
   const uploadMib = useCallback(async (file: File, _forceUpload = false, skipReload = false): Promise<UploadResult> => {
     try {
       const content = await file.text();
 
-      // Check if valid as MIB file
+      // Validate and extract module name without running a full parse on the main thread
       const validation = validateMibContent(content);
       if (!validation.isValid) {
         return {
@@ -171,9 +233,6 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
           reason: 'not-a-mib',
         };
       }
-
-      // Parse with parseMibModule() (OID unresolved)
-      const parsedModule = parseMibModule(content, file.name);
 
       // Look up an existing record for this file (indexed lookup, not a full read)
       const existingMib = await getMibByFileName(file.name);
@@ -188,15 +247,14 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
         uploadedAt: existingMib ? existingMib.uploadedAt : Date.now(), // Keep original upload time if existing
         lastAccessedAt: Date.now(),
         size: file.size,
-        mibName: parsedModule.moduleName,
+        mibName: validation.mibName || 'UNKNOWN',
         conflicts: undefined, // Updated by rebuildAllTrees
       };
 
       await saveMib(mibData);
 
-      // The file was just parsed for its module name; hand that result to the
-      // rebuild instead of letting it parse the same content again
-      noteParsedModule(mibData.id, content, parsedModule);
+      // Ensure the worker receives the new/updated content on rebuild
+      invalidateCachedMibs([mibData.id]);
 
       // Rebuild all MIBs (only if skipReload is false)
       if (!skipReload) {
@@ -219,6 +277,138 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
         error: error instanceof Error ? error.message : 'Unknown error',
       };
     }
+  }, [loadData, rebuildAllTrees]);
+
+  // Batch-upload multiple MIB files in a single lookup + save transaction, then
+  // rebuild once. Avoids N*2 individual IndexedDB transactions, redundant
+  // main-thread parsing, and duplicate rebuilds when non-MIB files are skipped.
+  const uploadMibs = useCallback(async (
+    files: File[],
+    onProgress?: (
+      processed: number,
+      total: number,
+      currentFile: string,
+      phase?: 'reading' | 'saving' | 'rebuilding'
+    ) => void
+  ): Promise<Array<{ file: File; result: UploadResult }>> => {
+    const results: Array<{ file: File; result: UploadResult }> = [];
+    if (files.length === 0) return results;
+
+    // Look up existing records for all file names in one readonly transaction
+    let existingByFileName: Map<string, StoredMibData>;
+    try {
+      existingByFileName = await getMibsByFileNames(files.map(f => f.name));
+    } catch (error) {
+      console.error('Failed to look up existing MIBs:', error);
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      return files.map(file => ({
+        file,
+        result: { success: false, error: message },
+      }));
+    }
+
+    const toSaveByFileName = new Map<string, StoredMibData>();
+    const savedIds = new Set<string>();
+    const now = Date.now();
+    let processed = 0;
+
+    for (let offset = 0; offset < files.length; offset += FILE_READ_CONCURRENCY) {
+      const batch = files.slice(offset, offset + FILE_READ_CONCURRENCY);
+      const texts = await Promise.all(
+        batch.map(async file => {
+          try {
+            return { file, content: await file.text(), readError: null as unknown };
+          } catch (readError) {
+            return { file, content: '', readError };
+          }
+        })
+      );
+
+      for (const { file, content, readError } of texts) {
+        processed++;
+
+        if (readError) {
+          results.push({
+            file,
+            result: {
+              success: false,
+              error: readError instanceof Error ? readError.message : 'Failed to read file',
+            },
+          });
+          continue;
+        }
+
+        const validation = validateMibContent(content);
+        if (!validation.isValid) {
+          results.push({
+            file,
+            result: {
+              success: false,
+              error: validation.error,
+              reason: 'not-a-mib',
+            },
+          });
+          continue;
+        }
+
+        const existing = toSaveByFileName.get(file.name) ?? existingByFileName.get(file.name);
+        const mibData: StoredMibData = {
+          id: existing ? existing.id : generateId(),
+          fileName: file.name,
+          content,
+          nodeCount: 0,
+          uploadedAt: existing ? existing.uploadedAt : now,
+          lastAccessedAt: now,
+          size: file.size,
+          mibName: validation.mibName || 'UNKNOWN',
+          conflicts: undefined,
+        };
+
+        toSaveByFileName.set(file.name, mibData);
+        savedIds.add(mibData.id);
+        results.push({ file, result: { success: true } });
+      }
+
+      onProgress?.(processed, files.length, batch[batch.length - 1].name, 'reading');
+    }
+
+    const markQueuedAsFailed = (message: string) => {
+      for (const entry of results) {
+        if (entry.result.success) {
+          entry.result = { success: false, error: message };
+        }
+      }
+    };
+
+    if (toSaveByFileName.size > 0) {
+      onProgress?.(files.length, files.length, '', 'saving');
+      try {
+        await saveMibs(Array.from(toSaveByFileName.values()));
+      } catch (error) {
+        console.error('Failed to save uploaded MIBs:', error);
+        const message = error instanceof Error ? error.message : 'Failed to save MIBs to storage';
+        markQueuedAsFailed(message);
+        return results;
+      }
+
+      invalidateCachedMibs(savedIds);
+
+      onProgress?.(files.length, files.length, '', 'rebuilding');
+      try {
+        await rebuildAllTrees();
+      } catch (error) {
+        console.error('Failed to rebuild after batch upload:', error);
+        const message = error instanceof Error ? error.message : 'Failed to rebuild MIB tree';
+        try {
+          await loadData();
+        } catch (reloadError) {
+          console.error('Failed to reload data after rebuild failure:', reloadError);
+        }
+        markQueuedAsFailed(`Failed to rebuild tree: ${message}`);
+      }
+    }
+
+    return results;
   }, [loadData, rebuildAllTrees]);
 
   // Delete a single MIB
@@ -272,7 +462,7 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
   // Upload MIB from text content
   const uploadMibFromText = useCallback(async (content: string, fileName: string, skipReload = false): Promise<UploadResult> => {
     try {
-      // Check if valid as MIB file
+      // Validate and extract module name without running a full parse on the main thread
       const validation = validateMibContent(content);
       if (!validation.isValid) {
         return {
@@ -281,9 +471,6 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
           reason: 'not-a-mib',
         };
       }
-
-      // Parse with parseMibModule() (OID unresolved)
-      const parsedModule = parseMibModule(content, fileName);
 
       // Look up an existing record for this file (indexed lookup, not a full read)
       const existingMib = await getMibByFileName(fileName);
@@ -297,14 +484,14 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
         uploadedAt: existingMib ? existingMib.uploadedAt : Date.now(),
         lastAccessedAt: Date.now(),
         size: new Blob([content]).size,
-        mibName: parsedModule.moduleName,
+        mibName: validation.mibName || 'UNKNOWN',
         conflicts: undefined,
       };
 
       await saveMib(mibData);
 
-      // Reuse the parse the upload already did (see uploadMib)
-      noteParsedModule(mibData.id, content, parsedModule);
+      // Ensure the worker receives the new/updated content on rebuild
+      invalidateCachedMibs([mibData.id]);
 
       // Rebuild all MIBs
       if (!skipReload) {
@@ -358,6 +545,7 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
     storageInfo,
     loading,
     uploadMib,
+    uploadMibs,
     uploadMibFromText,
     removeMib,
     removeMibs,

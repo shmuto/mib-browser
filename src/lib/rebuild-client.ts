@@ -10,9 +10,9 @@
  */
 
 import type { StoredMibData } from '../types/mib';
-import { runRebuild, primeParseCache } from './rebuild';
+import { runRebuild } from './rebuild';
 import type { RebuildInputMib, RebuildResult } from './rebuild';
-import type { ParsedModule } from '../types/mib';
+import { unpackTree } from './tree-codec';
 import type { RebuildRequest, RebuildResponse } from '../workers/rebuild.worker';
 
 type ResultHandler = (result: RebuildResult) => void;
@@ -29,9 +29,9 @@ const pendingRequests = new Map<number, (error: Error) => void>();
 // Ids whose content the worker has already parsed and cached
 let idsKnownToWorker = new Set<string>();
 
-// Parses done on the main thread (reading a module name during upload) that the
-// worker has not been told about yet
-const pendingPrimes = new Map<string, { content: string; module: ParsedModule }>();
+// Ids invalidated while each in-flight request is running, so a stale
+// `cachedIds` list from that request cannot mark them as cached again.
+const invalidatedDuringRequest = new Map<number, Set<string>>();
 
 function getWorker(): Worker | null {
   if (workerUnavailable) return null;
@@ -57,6 +57,7 @@ function resetWorker(reason = 'The rebuild worker stopped unexpectedly'): void {
   worker?.terminate();
   worker = null;
   idsKnownToWorker = new Set();
+  invalidatedDuringRequest.clear();
 
   // Fail everything that was waiting on the worker we just dropped
   const waiting = Array.from(pendingRequests.values());
@@ -65,16 +66,15 @@ function resetWorker(reason = 'The rebuild worker stopped unexpectedly'): void {
 }
 
 /**
- * Record a parse the caller has already done so the next rebuild can skip it.
- * On the main-thread path it goes straight into the shared cache; for the
- * worker it is held until the next request, which carries the content anyway.
+ * Mark MIB ids as modified so the next rebuild sends their updated content to
+ * the worker instead of relying on its previously cached parse.
  */
-export function noteParsedModule(id: string, content: string, module: ParsedModule): void {
-  if (getWorker()) {
-    pendingPrimes.set(id, { content, module });
+export function invalidateCachedMibs(ids: Iterable<string>): void {
+  for (const id of ids) {
     idsKnownToWorker.delete(id);
-  } else {
-    primeParseCache(id, content, module);
+    for (const invalidated of invalidatedDuringRequest.values()) {
+      invalidated.add(id);
+    }
   }
 }
 
@@ -94,6 +94,7 @@ function postRebuild(
   onResult: ResultHandler
 ): Promise<RebuildResult> {
   const requestId = nextRequestId++;
+  invalidatedDuringRequest.set(requestId, new Set());
 
   return new Promise((resolve, reject) => {
     let received: RebuildResult | null = null;
@@ -101,10 +102,12 @@ function postRebuild(
     const cleanup = () => {
       activeWorker.removeEventListener('message', handler);
       pendingRequests.delete(requestId);
+      invalidatedDuringRequest.delete(requestId);
     };
 
     pendingRequests.set(requestId, error => {
       activeWorker.removeEventListener('message', handler);
+      invalidatedDuringRequest.delete(requestId);
       reject(error);
     });
 
@@ -119,12 +122,23 @@ function postRebuild(
       }
 
       if (message.type === 'result') {
-        const { type: _type, requestId: _id, ...result } = message;
+        const { type: _type, requestId: _id, packedTree, ...rest } = message;
+        const result: RebuildResult = {
+          ...rest,
+          tree: unpackTree(packedTree),
+        };
         received = result;
 
         // The caller has to resend with content; do not publish this one
         if (!result.missingContentIds?.length) {
-          idsKnownToWorker = new Set(result.cachedIds);
+          const nextKnown = new Set(result.cachedIds);
+          const invalidated = invalidatedDuringRequest.get(requestId);
+          if (invalidated) {
+            for (const id of invalidated) {
+              nextKnown.delete(id);
+            }
+          }
+          idsKnownToWorker = nextKnown;
           onResult(result);
         }
         return;
@@ -153,14 +167,8 @@ export async function requestRebuild(
   const activeWorker = getWorker();
 
   if (!activeWorker) {
-    for (const [id, { content, module }] of pendingPrimes) {
-      primeParseCache(id, content, module);
-    }
-    pendingPrimes.clear();
     return runRebuild({ mibs: toInput(mibs, true) }, onResult);
   }
-
-  pendingPrimes.clear();
 
   let result: RebuildResult;
   try {

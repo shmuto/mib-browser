@@ -10,6 +10,8 @@
 
 import { runRebuild } from '../lib/rebuild';
 import type { RebuildInput, RebuildResult } from '../lib/rebuild';
+import { packTree, getPackedTreeTransferables } from '../lib/tree-codec';
+import type { PackedMibTree } from '../lib/tree-codec';
 
 export interface RebuildRequest {
   requestId: number;
@@ -17,7 +19,7 @@ export interface RebuildRequest {
 }
 
 export type RebuildResponse =
-  | ({ type: 'result'; requestId: number } & RebuildResult)
+  | ({ type: 'result'; requestId: number; packedTree: PackedMibTree } & Omit<RebuildResult, 'tree'>)
   | { type: 'persisted'; requestId: number }
   | { type: 'error'; requestId: number; message: string };
 
@@ -28,7 +30,12 @@ ctx.onmessage = async (event: MessageEvent<RebuildRequest>) => {
 
   try {
     await runRebuild(input, result => {
-      ctx.postMessage({ type: 'result', requestId, ...result } satisfies RebuildResponse);
+      const { tree, ...rest } = result;
+      const packedTree = packTree(tree);
+      ctx.postMessage(
+        { type: 'result', requestId, ...rest, packedTree } satisfies RebuildResponse,
+        getPackedTreeTransferables(packedTree)
+      );
     });
     ctx.postMessage({ type: 'persisted', requestId } satisfies RebuildResponse);
   } catch (error) {

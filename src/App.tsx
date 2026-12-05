@@ -37,6 +37,7 @@ export default function App() {
     storageInfo,
     loading,
     uploadMib,
+    uploadMibs,
     uploadMibFromText,
     removeMib,
     removeMibs,
@@ -247,14 +248,25 @@ export default function App() {
   // before the upload or delete - an outdated children list, a description from
   // a file that has since been replaced - or a node that no longer exists at all.
   useEffect(() => {
-    if (!selectedNode) return;
+    setSelectedNode(prev => {
+      if (!prev) return prev;
+      // null when the node is gone: its file was deleted, or it moved
+      return findNodeByOid(mergedTree, prev.oid, prev.name);
+    });
+  }, [mergedTree]);
 
-    const refreshed = findNodeByOid(mergedTree, selectedNode.oid, selectedNode.name);
-    if (refreshed === selectedNode) return;
+  // Clicked nodes may come from the search-filtered tree, whose nodes are
+  // shallow clones with pruned children. Resolving against the merged tree
+  // here (instead of in an effect) avoids a second render per click.
+  const handleSelectNode = useCallback((node: MibNode) => {
+    setSelectedNode(findNodeByOid(mergedTree, node.oid, node.name) ?? node);
+  }, [mergedTree]);
 
-    // null when the node is gone: its file was deleted, or it moved
-    setSelectedNode(refreshed);
-  }, [mergedTree, selectedNode]);
+  // Stable callbacks so memoized children do not re-render on every App render
+  const handleToggleCompactMode = useCallback(() => setCompactMode(prev => !prev), []);
+  const handleToggleNotificationsOnly = useCallback(() => setNotificationsOnly(prev => !prev), []);
+  const handleCloseViewingMib = useCallback(() => setViewingMib(null), []);
+  const handleCloseLicenses = useCallback(() => setShowLicenses(false), []);
 
   // Auto-expand tree to show selected node.
   // Returns the previous Set unchanged when the path is already expanded -
@@ -358,7 +370,7 @@ export default function App() {
             <aside className="bg-white border-r border-gray-200 flex flex-col h-full">
               <div className="p-4 border-b border-gray-200">
                 <h2 className="text-lg font-semibold text-gray-800 mb-4">Saved MIBs</h2>
-                <FileUploader onUpload={handleUpload} onUploadFromText={uploadMibFromText} onReload={handleUploadRecovery} onNotification={addNotification} />
+                <FileUploader onUpload={handleUpload} onUploadBatch={uploadMibs} onUploadFromText={uploadMibFromText} onReload={handleUploadRecovery} onNotification={addNotification} />
               </div>
 
               <div className="flex-1 overflow-y-auto">
@@ -406,16 +418,16 @@ export default function App() {
                   onExpandAll={handleExpandAll}
                   onCollapseAll={handleCollapseAll}
                   compactMode={compactMode}
-                  onToggleCompactMode={() => setCompactMode(!compactMode)}
+                  onToggleCompactMode={handleToggleCompactMode}
                   notificationsOnly={notificationsOnly}
-                  onToggleNotificationsOnly={() => setNotificationsOnly(!notificationsOnly)}
+                  onToggleNotificationsOnly={handleToggleNotificationsOnly}
                 />
               </div>
 
               <div className="flex-1 overflow-hidden">
                 <MibTreeView
                   tree={filteredTree}
-                  onSelectNode={setSelectedNode}
+                  onSelectNode={handleSelectNode}
                   selectedOid={selectedNode?.oid || null}
                   searchQuery={deferredSearchQuery}
                   expandedOids={expandedOids}
@@ -440,7 +452,7 @@ export default function App() {
               </div>
               <NodeDetails
                 node={selectedNode}
-                onSelectNode={setSelectedNode}
+                onSelectNode={handleSelectNode}
                 mibs={mibs}
                 onViewMib={setViewingMib}
                 tree={mergedTree}
@@ -454,10 +466,10 @@ export default function App() {
       </div>
 
       {/* MIB Content Viewer Modal */}
-      <MibContentModal mib={viewingMib} onClose={() => setViewingMib(null)} />
+      <MibContentModal mib={viewingMib} onClose={handleCloseViewingMib} />
 
       {/* Open Source Licenses Modal */}
-      <LicensesModal isOpen={showLicenses} onClose={() => setShowLicenses(false)} />
+      <LicensesModal isOpen={showLicenses} onClose={handleCloseLicenses} />
 
       {/* Toast Notifications */}
       <Toaster

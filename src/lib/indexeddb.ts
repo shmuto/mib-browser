@@ -1,4 +1,6 @@
 import type { StoredMibData, MibNode, TextualConvention } from '../types/mib';
+import { packTree, unpackTree } from './tree-codec';
+import type { PackedMibTree } from './tree-codec';
 
 const DB_NAME = 'mib-browser-db';
 const DB_VERSION = 2;
@@ -87,6 +89,34 @@ export async function getMibByFileName(fileName: string): Promise<StoredMibData 
   const index = transaction.objectStore(STORE_NAME).index('fileName');
   const result = await requestToPromise(index.get(fileName));
   return result || null;
+}
+
+// Look up multiple MIBs by file name in a single readonly transaction.
+// Much cheaper than awaiting getMibByFileName() per file during bulk uploads.
+export async function getMibsByFileNames(fileNames: string[]): Promise<Map<string, StoredMibData>> {
+  const results = new Map<string, StoredMibData>();
+  if (fileNames.length === 0) return results;
+
+  const uniqueNames = Array.from(new Set(fileNames));
+  const db = await openDB();
+
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(STORE_NAME, 'readonly');
+    const index = transaction.objectStore(STORE_NAME).index('fileName');
+
+    transaction.oncomplete = () => resolve(results);
+    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error);
+
+    for (const fileName of uniqueNames) {
+      const request = index.get(fileName);
+      request.onsuccess = () => {
+        if (request.result) {
+          results.set(fileName, request.result);
+        }
+      };
+    }
+  });
 }
 
 // Count stored MIBs without reading their contents
@@ -254,6 +284,7 @@ export async function saveMergedTree(
   tree: MibNode[],
   textualConventions: TextualConvention[] = []
 ): Promise<void> {
+  const packedTree = packTree(tree);
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(TREE_STORE_NAME, 'readwrite');
@@ -265,13 +296,21 @@ export async function saveMergedTree(
     transaction.onerror = () => reject(transaction.error);
     transaction.onabort = () => reject(transaction.error);
 
-    store.put({ id: TREE_KEY, tree, textualConventions });
+    store.put({ id: TREE_KEY, packedTree, textualConventions });
   });
+}
+
+interface StoredMergedTreeRecord {
+  id: string;
+  packedTree?: PackedMibTree;
+  tree?: MibNode[];
+  textualConventions?: TextualConvention[];
 }
 
 // Load merged tree.
 // `textualConventions` is undefined for trees stored before they were persisted,
 // which the caller treats as "not available" rather than "none".
+// Supports both the compact packed format and legacy nested records.
 export async function loadMergedTree(): Promise<{
   tree: MibNode[];
   textualConventions?: TextualConvention[];
@@ -283,9 +322,12 @@ export async function loadMergedTree(): Promise<{
     const request = store.get(TREE_KEY);
 
     request.onsuccess = () => {
-      const result = request.result;
+      const result = request.result as StoredMergedTreeRecord | undefined;
+      const tree = result?.packedTree
+        ? unpackTree(result.packedTree)
+        : result?.tree || [];
       resolve({
-        tree: result?.tree || [],
+        tree,
         textualConventions: result?.textualConventions,
       });
     };

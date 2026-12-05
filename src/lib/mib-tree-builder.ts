@@ -6,11 +6,13 @@
 import type { MibNode, ParsedModule, TreeBuildNode } from '../types/mib';
 
 export class MibTreeBuilder {
-  // Symbol Map: "ModuleName::ObjectName" → TreeBuildNode
-  private symbolMap: Map<string, TreeBuildNode>;
+  // Nested Symbol Map: ModuleName -> (ObjectName -> TreeBuildNode)
+  // Avoids concatenating `"ModuleName::ObjectName"` strings on every register and lookup.
+  private moduleSymbols: Map<string, Map<string, TreeBuildNode>>;
 
-  // Simple name lookup (cross-module)
-  private nameMap: Map<string, TreeBuildNode[]>;
+  // Cross-module unique name lookup: maps an ObjectName to its single TreeBuildNode,
+  // or `null` once a second node shares that name (only unique names are used as fallback).
+  private uniqueNameMap: Map<string, TreeBuildNode | null>;
 
   // IMPORTS information: Map<"TargetModule", Map<"Symbol", "SourceModule">>
   private importsMap: Map<string, Map<string, string>>;
@@ -24,6 +26,9 @@ export class MibTreeBuilder {
   // Seed node lookup by name (avoids a linear scan per parent resolution)
   private seedMap: Map<string, TreeBuildNode>;
 
+  // Seed node lookup by OID (for numeric root arc assignments like `{ 1 3 6 ... }`)
+  private seedByOid: Map<string, TreeBuildNode>;
+
   // Nodes that were merged into an equivalent node, and what they became.
   // A module that re-declares an anchor another module already declared gets
   // its duplicate merged away; anything still resolving to the duplicate has
@@ -31,22 +36,42 @@ export class MibTreeBuilder {
   // no longer part of the tree and disappear.
   private mergedInto: Map<TreeBuildNode, TreeBuildNode>;
 
-  // Per-parent index of "name|subid" -> child node.
-  // Lets parent linking detect duplicate children in O(1) instead of scanning
-  // the whole children array, which is quadratic for parents with many
-  // children (e.g. `enterprises` with hundreds of vendor MIBs loaded).
+  // Per-parent index of "name|subid" -> child node (created lazily once a parent
+  // reaches CHILD_INDEX_THRESHOLD children so small internal nodes don't allocate Maps,
+  // while wide parents like `enterprises` still stay O(1)).
   private childIndex: Map<TreeBuildNode, Map<string, TreeBuildNode>>;
 
+  private static readonly CHILD_INDEX_THRESHOLD = 8;
+
   constructor() {
-    this.symbolMap = new Map();
-    this.nameMap = new Map();
+    this.moduleSymbols = new Map();
+    this.uniqueNameMap = new Map();
     this.importsMap = new Map();
     this.orphanNodes = [];
     this.seedNodes = [];
     this.seedMap = new Map();
+    this.seedByOid = new Map();
     this.childIndex = new Map();
     this.mergedInto = new Map();
     this.registerSeedNodes();
+  }
+
+  private getOrCreateModuleMap(moduleName: string): Map<string, TreeBuildNode> {
+    let map = this.moduleSymbols.get(moduleName);
+    if (!map) {
+      map = new Map();
+      this.moduleSymbols.set(moduleName, map);
+    }
+    return map;
+  }
+
+  private registerUniqueName(name: string, node: TreeBuildNode): void {
+    const existing = this.uniqueNameMap.get(name);
+    if (existing === undefined) {
+      this.uniqueNameMap.set(name, node);
+    } else if (existing !== null) {
+      this.uniqueNameMap.set(name, null);
+    }
   }
 
   /**
@@ -87,54 +112,51 @@ export class MibTreeBuilder {
   private detectMissingMibs(): Set<string> {
     const missingMibs = new Set<string>();
 
-    this.orphanNodes.forEach(node => {
+    for (let i = 0; i < this.orphanNodes.length; i++) {
+      const node = this.orphanNodes[i];
       const parentName = node.parentName;
-      if (!parentName) return;
+      if (!parentName) continue;
 
       // Check IMPORTS information for this module
       const imports = this.importsMap.get(node.moduleName);
       if (imports && imports.has(parentName)) {
-        const sourceMib = imports.get(parentName)!;
-        missingMibs.add(sourceMib);
+        missingMibs.add(imports.get(parentName)!);
       }
-    });
+    }
 
     return missingMibs;
   }
 
   // === Pass 1: Symbol Registration ===
   private pass1_registerSymbols(modules: ParsedModule[]): void {
-    modules.forEach(mod => {
+    for (let m = 0; m < modules.length; m++) {
+      const mod = modules[m];
       // Save IMPORTS information
       this.importsMap.set(mod.moduleName, mod.imports);
+      const modMap = this.getOrCreateModuleMap(mod.moduleName);
+      const objects = mod.objects;
 
-      mod.objects.forEach(obj => {
+      for (let i = 0; i < objects.length; i++) {
+        const obj = objects[i];
+
         // Check if a seed node with the same name and parent exists
-        const seedKey = `SNMPv2-SMI::${obj.name}`;
-        const existingSeedNode = this.symbolMap.get(seedKey);
-
-        if (existingSeedNode) {
-          // Compare subid (handle both number and array)
-          const seedSubid = existingSeedNode.subid;
-          const objSubid = obj.subid;
-
-          const subidsMatch = this.subidsEqual(seedSubid, objSubid);
-
-          // If seed node exists with same parent and subid, skip this node (use seed node instead)
-          if (existingSeedNode.parentName === obj.parentName && subidsMatch) {
-            // Update seed node with additional information from MIB file if missing
-            if (obj.description && !existingSeedNode.description) {
-              existingSeedNode.description = obj.description;
-            }
-            if (obj.type && existingSeedNode.type === 'OBJECT IDENTIFIER') {
-              existingSeedNode.type = obj.type; // Update if MIB has more specific type
-            }
-
-            // Also register with the MIB's module name key for resolution
-            const uniqueKey = `${mod.moduleName}::${obj.name}`;
-            this.symbolMap.set(uniqueKey, existingSeedNode);
-            return; // Skip creating new node
+        const existingSeedNode = this.seedMap.get(obj.name);
+        if (
+          existingSeedNode &&
+          existingSeedNode.parentName === obj.parentName &&
+          this.subidsEqual(existingSeedNode.subid, obj.subid)
+        ) {
+          // Update seed node with additional information from MIB file if missing
+          if (obj.description && !existingSeedNode.description) {
+            existingSeedNode.description = obj.description;
           }
+          if (obj.type && existingSeedNode.type === 'OBJECT IDENTIFIER') {
+            existingSeedNode.type = obj.type; // Update if MIB has more specific type
+          }
+
+          // Also register under the MIB's module name for resolution
+          modMap.set(obj.name, existingSeedNode);
+          continue; // Skip creating new node
         }
 
         const node: TreeBuildNode = {
@@ -155,35 +177,38 @@ export class MibTreeBuilder {
           fileName: obj.fileName || mod.fileName,
         };
 
-        // Register in Symbol Map (unique key)
-        const uniqueKey = `${mod.moduleName}::${obj.name}`;
-        this.symbolMap.set(uniqueKey, node);
+        // Register in per-module Symbol Map (last definition wins within a module)
+        modMap.set(obj.name, node);
 
-        // Register in Name Map (allow duplicate names)
-        if (!this.nameMap.has(obj.name)) {
-          this.nameMap.set(obj.name, []);
-        }
-        this.nameMap.get(obj.name)!.push(node);
-      });
-    });
+        // Register in unique cross-module Name Map
+        this.registerUniqueName(obj.name, node);
+      }
+    }
   }
 
   // === Pass 2: Parent Linking ===
   private pass2_linkParents(): void {
-    for (const node of this.symbolMap.values()) {
-      if (!node.parentName) {
-        // No parent (root node)
-        continue;
-      }
+    for (const modMap of this.moduleSymbols.values()) {
+      for (const node of modMap.values()) {
+        if (!node.parentName) {
+          // No parent (root node)
+          continue;
+        }
 
-      const parentNode = this.resolveParent(node);
+        // Seed nodes are already linked by buildSeedHierarchy()
+        if (this.seedMap.get(node.name) === node) {
+          continue;
+        }
 
-      if (parentNode) {
-        // Link (or merge into an existing duplicate child) via the child index
-        this.attachChild(parentNode, node);
-      } else {
-        // Parent not found - add to Orphan List
-        this.orphanNodes.push(node);
+        const parentNode = this.resolveParent(node);
+
+        if (parentNode) {
+          // Link (or merge into an existing duplicate child)
+          this.attachChild(parentNode, node);
+        } else {
+          // Parent not found - add to Orphan List
+          this.orphanNodes.push(node);
+        }
       }
     }
   }
@@ -206,8 +231,9 @@ export class MibTreeBuilder {
     let index = this.childIndex.get(parent);
     if (!index) {
       index = new Map();
-      for (const child of parent.children) {
-        index.set(this.childKey(child as TreeBuildNode), child as TreeBuildNode);
+      const children = parent.children as TreeBuildNode[];
+      for (let i = 0; i < children.length; i++) {
+        index.set(this.childKey(children[i]), children[i]);
       }
       this.childIndex.set(parent, index);
     }
@@ -218,6 +244,8 @@ export class MibTreeBuilder {
    * Follow a node that was merged away to the node it was merged into
    */
   private resolveMerged(node: TreeBuildNode): TreeBuildNode {
+    if (this.mergedInto.size === 0) return node;
+
     let current = node;
     // Merges form a chain, never a cycle: a node is only ever merged into one
     // that is already in the tree. The bound is belt and braces.
@@ -239,13 +267,34 @@ export class MibTreeBuilder {
 
     if (parent === node) return;
 
-    const index = this.getChildIndex(parent);
+    const children = parent.children as TreeBuildNode[];
+    let index = this.childIndex.get(parent);
+
+    // Small parents (most internal nodes) scan a few items linearly without
+    // allocating a per-parent Map; wide parents switch to the O(1) childIndex.
+    if (!index && children.length < MibTreeBuilder.CHILD_INDEX_THRESHOLD) {
+      for (let i = 0; i < children.length; i++) {
+        const existing = children[i];
+        if (existing.name === node.name && this.subidsEqual(existing.subid, node.subid)) {
+          if (existing === node) return;
+          this.mergeDuplicate(node, existing);
+          return;
+        }
+      }
+      children.push(node);
+      return;
+    }
+
+    if (!index) {
+      index = this.getChildIndex(parent);
+    }
+
     const key = this.childKey(node);
     const existing = index.get(key);
 
     if (!existing) {
       // Establish parent-child relationship (parent OID will be set in Pass3)
-      parent.children.push(node);
+      children.push(node);
       index.set(key, node);
       return;
     }
@@ -255,6 +304,10 @@ export class MibTreeBuilder {
       return;
     }
 
+    this.mergeDuplicate(node, existing);
+  }
+
+  private mergeDuplicate(node: TreeBuildNode, existing: TreeBuildNode): void {
     // Merge this node into the existing duplicate, and remember the
     // redirection so later lookups of the duplicate find the survivor
     this.mergedInto.set(node, existing);
@@ -263,21 +316,27 @@ export class MibTreeBuilder {
     node.children = [];
     this.childIndex.delete(node);
 
-    // Re-attach through this same method so a grandchild that also duplicates
+    // Re-attach through attachChild so a grandchild that also duplicates
     // one of the survivor's children merges rather than being dropped
-    grandChildren.forEach(grandChild => this.attachChild(existing, grandChild));
+    for (let i = 0; i < grandChildren.length; i++) {
+      this.attachChild(existing, grandChildren[i]);
+    }
   }
 
   /**
    * Compare two subid values (handles both number and array)
    */
   private subidsEqual(a: number | number[] | undefined, b: number | number[] | undefined): boolean {
-    if (a === undefined && b === undefined) return true;
+    if (a === b) return true;
     if (a === undefined || b === undefined) return false;
     if (Array.isArray(a) && Array.isArray(b)) {
-      return a.length === b.length && a.every((v, i) => v === b[i]);
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+      }
+      return true;
     }
-    return a === b;
+    return false;
   }
 
   /**
@@ -287,8 +346,7 @@ export class MibTreeBuilder {
     const parentName = node.parentName!;
 
     // 1. Search within the same module
-    const sameModuleKey = `${node.moduleName}::${parentName}`;
-    let parent = this.symbolMap.get(sameModuleKey);
+    let parent = this.moduleSymbols.get(node.moduleName)?.get(parentName);
     if (parent) {
       return parent;
     }
@@ -297,8 +355,7 @@ export class MibTreeBuilder {
     const imports = this.importsMap.get(node.moduleName);
     const declaredSource = imports?.get(parentName);
     if (declaredSource) {
-      const importedKey = `${declaredSource}::${parentName}`;
-      parent = this.symbolMap.get(importedKey);
+      parent = this.moduleSymbols.get(declaredSource)?.get(parentName);
       if (parent) {
         return parent;
       }
@@ -314,8 +371,9 @@ export class MibTreeBuilder {
     // names a root arc rather than a node. It is legal SMI, and resolving it
     // to the seed with that OID is the difference between the module landing
     // in the tree and disappearing from it without a word.
-    if (/^\d+$/.test(parentName)) {
-      const rootArc = this.seedNodes.find(seed => seed.oid === parentName);
+    const firstCode = parentName.charCodeAt(0);
+    if (firstCode >= 48 && firstCode <= 57 && /^\d+$/.test(parentName)) {
+      const rootArc = this.seedByOid.get(parentName);
       if (rootArc) {
         return rootArc;
       }
@@ -330,12 +388,7 @@ export class MibTreeBuilder {
       return null;
     }
 
-    const candidates = this.nameMap.get(parentName);
-    if (candidates && candidates.length === 1) {
-      return candidates[0]; // Only if unique
-    }
-
-    return null;
+    return this.uniqueNameMap.get(parentName) ?? null;
   }
 
   /**
@@ -395,17 +448,18 @@ export class MibTreeBuilder {
     let retry = 0;
 
     while (this.orphanNodes.length > 0 && retry < maxRetries) {
-      const currentOrphans = [...this.orphanNodes];
+      const currentOrphans = this.orphanNodes;
       this.orphanNodes = [];
 
-      currentOrphans.forEach(node => {
+      for (let i = 0; i < currentOrphans.length; i++) {
+        const node = currentOrphans[i];
         const parent = this.resolveParent(node);
         if (parent) {
           this.attachChild(parent, node);
         } else {
           this.orphanNodes.push(node); // Still orphan
         }
-      });
+      }
 
       retry++;
     }
@@ -417,53 +471,54 @@ export class MibTreeBuilder {
     // Most seeds (org, dod, internet, ...) are descendants of `iso`, so
     // starting from every seed walked the same subtrees once per level of the
     // seed hierarchy.
-    this.seedNodes.forEach(seed => {
-      if (seed.parentName) return; // Reached through its own parent seed
-      this.computeOidRecursive(seed, new Set());
-    });
+    const visited = new Set<TreeBuildNode>();
+    for (let i = 0; i < this.seedNodes.length; i++) {
+      const seed = this.seedNodes[i];
+      if (seed.parentName) continue; // Reached through its own parent seed
+      this.computeOidRecursive(seed, visited);
+    }
   }
 
-  private computeOidRecursive(node: TreeBuildNode, visited: Set<string>): void {
-    const key = `${node.moduleName}::${node.name}`;
-
-    // Cycle detection.
+  private computeOidRecursive(node: TreeBuildNode, visited: Set<TreeBuildNode>): void {
+    // Cycle detection using node identity (unique per module::name).
     // `visited` holds the nodes on the current root-to-node path only: entries
-    // are removed on the way back up, so a single Set is reused instead of
-    // copying it for every child (which was O(nodes x depth) allocations).
-    if (visited.has(key)) {
+    // are removed on the way back up, so a single Set is reused without
+    // allocating a string key or copying the Set per child.
+    if (visited.has(node)) {
       // Kept out of the format-string argument: it comes from the MIB text
-      console.error('[Cycle Detected]', key);
+      console.error('[Cycle Detected]', `${node.moduleName}::${node.name}`);
       return;
     }
 
-    visited.add(key);
+    visited.add(node);
 
     // OID is already set for seed nodes
     // For other nodes, compute from parent's OID + subid
     // (parent-child relationships are already established in Pass2 via children array)
+    const parentOid = node.oid;
+    const children = node.children as TreeBuildNode[];
 
-    // Recurse to children and compute their OIDs
-    node.children.forEach(child => {
-      const childNode = child as TreeBuildNode;
+    for (let i = 0; i < children.length; i++) {
+      const childNode = children[i];
 
       // Compute child OID from parent OID + child subid
-      if (node.oid && childNode.subid !== undefined) {
+      if (parentOid && childNode.subid !== undefined) {
         if (Array.isArray(childNode.subid)) {
           // Multiple SubID support (e.g., { aristaProducts 3011 7124 3282 })
-          childNode.oid = `${node.oid}.${childNode.subid.join('.')}`;
+          childNode.oid = `${parentOid}.${childNode.subid.join('.')}`;
         } else {
           // Single SubID
-          childNode.oid = `${node.oid}.${childNode.subid}`;
+          childNode.oid = `${parentOid}.${childNode.subid}`;
         }
 
         // Set parent reference to parent's OID
-        childNode.parent = node.oid;
+        childNode.parent = parentOid;
       }
 
       this.computeOidRecursive(childNode, visited);
-    });
+    }
 
-    visited.delete(key);
+    visited.delete(node);
   }
 
   // === Helper: Seed node registration ===
@@ -501,7 +556,10 @@ export class MibTreeBuilder {
       { name: 'snmp', oid: '1.3.6.1.2.1.11', subid: 11 },
     ];
 
-    seeds.forEach(s => {
+    const smiMap = this.getOrCreateModuleMap('SNMPv2-SMI');
+
+    for (let i = 0; i < seeds.length; i++) {
+      const s = seeds[i];
       const node: TreeBuildNode = {
         name: s.name,
         oid: s.oid,
@@ -519,13 +577,10 @@ export class MibTreeBuilder {
       };
       this.seedNodes.push(node);
       this.seedMap.set(s.name, node);
-      this.symbolMap.set(`SNMPv2-SMI::${s.name}`, node);
-
-      if (!this.nameMap.has(s.name)) {
-        this.nameMap.set(s.name, []);
-      }
-      this.nameMap.get(s.name)!.push(node);
-    });
+      this.seedByOid.set(s.oid, node);
+      smiMap.set(s.name, node);
+      this.registerUniqueName(s.name, node);
+    }
 
     // Build seed node parent-child relationships
     // iso -> org -> dod -> internet -> ...
@@ -558,17 +613,17 @@ export class MibTreeBuilder {
       { child: 'snmp', parent: 'mib-2' },
     ];
 
-    hierarchy.forEach(({ child, parent }) => {
+    for (let i = 0; i < hierarchy.length; i++) {
+      const { child, parent } = hierarchy[i];
       const childNode = this.seedMap.get(child);
       const parentNode = this.seedMap.get(parent);
 
       if (childNode && parentNode) {
         childNode.parent = parentNode.oid;
         childNode.parentName = parent; // Set parent name for duplicate detection
-        this.getChildIndex(parentNode).set(this.childKey(childNode), childNode);
         parentNode.children.push(childNode);
       }
-    });
+    }
   }
 
   private buildTreeFromSeeds(): MibNode[] {
@@ -588,7 +643,13 @@ export class MibTreeBuilder {
   }
 
   private convertToMibNode(node: TreeBuildNode): MibNode {
-    return {
+    const srcChildren = node.children;
+    const children = new Array<MibNode>(srcChildren.length);
+    for (let i = 0; i < srcChildren.length; i++) {
+      children[i] = this.convertToMibNode(srcChildren[i] as TreeBuildNode);
+    }
+
+    const out: MibNode = {
       oid: node.oid,
       name: node.name,
       parent: node.parent,
@@ -597,11 +658,13 @@ export class MibTreeBuilder {
       access: node.access || '',
       status: node.status || '',
       description: node.description || '',
-      children: node.children.map(c => this.convertToMibNode(c as TreeBuildNode)),
+      children,
       mibName: node.moduleName, // Use moduleName from TreeBuildNode
       fileName: node.fileName, // Include fileName
-      variables: node.variables, // Varbinds of a notification, if any
-      isExpanded: false,
     };
+    if (node.variables !== undefined) {
+      out.variables = node.variables; // Varbinds of a notification, if any
+    }
+    return out;
   }
 }

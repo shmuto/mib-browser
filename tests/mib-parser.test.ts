@@ -74,6 +74,57 @@ END`;
     expect(result.isValid).toBe(false);
     expect(result.error).toContain('module definition');
   });
+
+  test('returns the module name of a valid file', () => {
+    expect(validateMibContent(MINIMAL).mibName).toBe('MIN-MIB');
+  });
+
+  test('returns the module name when the header follows comments or wraps lines', () => {
+    const content = `-- FAKE-MIB DEFINITIONS ::= BEGIN (commented out)
+-- "a quote in a comment
+REAL-MIB
+  DEFINITIONS ::=
+  BEGIN
+foo OBJECT IDENTIFIER ::= { iso 1 } -- trailing "comment
+bar OBJECT IDENTIFIER ::= { foo 2 }
+END`;
+    const result = validateMibContent(content);
+    expect(result.isValid).toBe(true);
+    expect(result.mibName).toBe('REAL-MIB');
+  });
+
+  test('keeps "--" inside a string literal from starting a comment', () => {
+    const content = `STR-MIB DEFINITIONS ::= BEGIN
+foo OBJECT-TYPE
+    SYNTAX      INTEGER
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "has -- dashes"
+    ::= { iso 9 }
+END`;
+    const parsed = parseMibModule(content, 'STR-MIB.txt');
+    expect(parsed.objects.find(o => o.name === 'foo')?.description).toContain('has -- dashes');
+  });
+
+  // Regression: PDF/Word copy-pasted vendor MIBs often contain U+00A0 (NBSP)
+  // right after '{' or around '::='. Trimming only ASCII <= 32 left a leading
+  // empty token after split(/\s+/), dropping the node's parent name.
+  test('parses OID assignments containing non-breaking spaces (U+00A0)', () => {
+    const content = `NBSP-MIB DEFINITIONS ::= BEGIN
+foo\u00a0OBJECT IDENTIFIER ::=\u00a0{\u00a0iso 9 }
+bar OBJECT-TYPE
+    SYNTAX      INTEGER
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "after nbsp"
+    ::=\u00a0{\u00a0foo\u00a01\u00a0}
+END`;
+    const parsed = parseMibModule(content, 'NBSP-MIB.txt');
+    const foo = parsed.objects.find(o => o.name === 'foo');
+    const bar = parsed.objects.find(o => o.name === 'bar');
+    expect(foo).toMatchObject({ name: 'foo', parentName: 'iso', subid: 9 });
+    expect(bar).toMatchObject({ name: 'bar', parentName: 'foo', subid: 1 });
+  });
 });
 
 describe('parseMibModule: module name', () => {
