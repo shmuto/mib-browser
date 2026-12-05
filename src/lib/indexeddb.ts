@@ -1,6 +1,7 @@
 import type { StoredMibData, MibNode, TextualConvention } from '../types/mib';
-import { packTree, unpackTree } from './tree-codec';
+import { MERGED_TREE_RECORD_KEY, packTree, unpackTree } from './tree-codec';
 import type { PackedMibTree } from './tree-codec';
+import { estimateValueByteSize } from './storage';
 
 const DB_NAME = 'mib-browser-db';
 const DB_VERSION = 2;
@@ -211,36 +212,50 @@ export async function clearAllMibs(): Promise<void> {
   });
 }
 
-// Get storage size estimate (IndexedDB quota)
-//
-// What the browser reports is what counts against the quota, and that is more
-// than the files: the merged tree is stored too, and it is usually the largest
-// record of all. Summing the source file sizes - which is all this used to do -
-// reported a fraction of the real usage under a figure labelled "IndexedDB".
-//
-// Pass already-loaded MIBs for the fallback path; the browser estimate needs
-// no records read at all.
-export async function getStorageInfo(
-  knownMibs?: StoredMibData[]
-): Promise<{ used: number; available: number; percentage: number }> {
-  let quota = 50 * 1024 * 1024; // Default: 50MB
-  let used: number | null = null;
+// Read the raw mergedTree record and estimate its byte size without unpacking it
+async function getMergedTreeByteSize(): Promise<number> {
+  if (typeof indexedDB === 'undefined') return 0;
 
-  if ('storage' in navigator && 'estimate' in navigator.storage) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(TREE_STORE_NAME, 'readonly');
+    const store = transaction.objectStore(TREE_STORE_NAME);
+    const request = store.get(MERGED_TREE_RECORD_KEY);
+
+    request.onsuccess = () => {
+      const result = request.result as StoredMergedTreeRecord | undefined;
+      resolve(result ? estimateValueByteSize(result) : 0);
+    };
+    request.onerror = () => reject(request.error);
+  });
+}
+
+// Get storage size used by this app's IndexedDB database (`mib-browser-db`)
+//
+// Measures only the records persisted by this app (`mibs` and `mergedTree`)
+// instead of `navigator.storage.estimate().usage`, which aggregates every app
+// and storage backend (Cache API, Service Workers, other IndexedDB databases)
+// sharing the same origin (e.g. GitHub Pages or localhost).
+//
+// Pass already-loaded MIBs and the merged tree's byte size to avoid
+// re-reading IndexedDB records.
+export async function getStorageInfo(
+  knownMibs?: StoredMibData[],
+  knownTreeByteSize?: number
+): Promise<{ used: number; available: number; percentage: number }> {
+  const mibs = knownMibs ?? (await getAllMibs());
+  const mibsBytes = estimateValueByteSize(mibs);
+  const treeBytes = knownTreeByteSize ?? (await getMergedTreeByteSize());
+  const used = mibsBytes + treeBytes;
+
+  let quota = 50 * 1024 * 1024; // Default: 50MB
+  if (typeof navigator !== 'undefined' && 'storage' in navigator && 'estimate' in navigator.storage) {
     try {
       const estimate = await navigator.storage.estimate();
       quota = estimate.quota || quota;
-      if (typeof estimate.usage === 'number' && estimate.usage > 0) {
-        used = estimate.usage;
-      }
     } catch {
-      // No estimate available - fall back to the stored file sizes below
+      // Keep default quota when storage.estimate() is unavailable
     }
-  }
-
-  if (used === null) {
-    const mibs = knownMibs ?? (await getAllMibs());
-    used = mibs.reduce((acc, mib) => acc + mib.size, 0);
   }
 
   return {
@@ -274,8 +289,6 @@ export async function migrateFromLocalStorage(): Promise<number> {
 }
 
 // Save merged tree (single instance)
-const TREE_KEY = 'merged-tree';
-
 // The TEXTUAL-CONVENTIONs are stored alongside the tree because the rebuild has
 // already parsed every module and therefore has them in hand. Without this the
 // node details panel would have to re-parse every stored MIB to resolve a
@@ -283,8 +296,14 @@ const TREE_KEY = 'merged-tree';
 export async function saveMergedTree(
   tree: MibNode[],
   textualConventions: TextualConvention[] = []
-): Promise<void> {
+): Promise<number> {
   const packedTree = packTree(tree);
+  const record: StoredMergedTreeRecord = {
+    id: MERGED_TREE_RECORD_KEY,
+    packedTree,
+    textualConventions,
+  };
+  const byteSize = estimateValueByteSize(record);
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(TREE_STORE_NAME, 'readwrite');
@@ -292,11 +311,11 @@ export async function saveMergedTree(
 
     // The merged tree is the largest thing written here, so it is the write
     // most likely to fail at commit time. Settle on the transaction.
-    transaction.oncomplete = () => resolve();
+    transaction.oncomplete = () => resolve(byteSize);
     transaction.onerror = () => reject(transaction.error);
     transaction.onabort = () => reject(transaction.error);
 
-    store.put({ id: TREE_KEY, packedTree, textualConventions });
+    store.put(record);
   });
 }
 
@@ -314,21 +333,24 @@ interface StoredMergedTreeRecord {
 export async function loadMergedTree(): Promise<{
   tree: MibNode[];
   textualConventions?: TextualConvention[];
+  byteSize: number;
 }> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(TREE_STORE_NAME, 'readonly');
     const store = transaction.objectStore(TREE_STORE_NAME);
-    const request = store.get(TREE_KEY);
+    const request = store.get(MERGED_TREE_RECORD_KEY);
 
     request.onsuccess = () => {
       const result = request.result as StoredMergedTreeRecord | undefined;
+      const byteSize = result ? estimateValueByteSize(result) : 0;
       const tree = result?.packedTree
         ? unpackTree(result.packedTree)
         : result?.tree || [];
       resolve({
         tree,
         textualConventions: result?.textualConventions,
+        byteSize,
       });
     };
     request.onerror = () => reject(request.error);
@@ -346,6 +368,6 @@ export async function clearMergedTree(): Promise<void> {
     transaction.onerror = () => reject(transaction.error);
     transaction.onabort = () => reject(transaction.error);
 
-    store.delete(TREE_KEY);
+    store.delete(MERGED_TREE_RECORD_KEY);
   });
 }

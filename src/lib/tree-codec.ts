@@ -11,7 +11,10 @@
  * zero-copy, and keeps IndexedDB records smaller and faster to read on startup.
  */
 
-import type { MibNode } from '../types/mib';
+import type { MibNode, TextualConvention } from '../types/mib';
+import { estimateValueByteSize } from './storage';
+
+export const MERGED_TREE_RECORD_KEY = 'merged-tree';
 
 export interface PackedMibTree {
   version: 1;
@@ -177,4 +180,19 @@ export function getPackedTreeTransferables(packed: PackedMibTree): Transferable[
     packed.mibNameId.buffer,
     packed.fileNameId.buffer,
   ];
+}
+
+/**
+ * Estimate the byte size of the IndexedDB record persisted for a packed tree
+ * and its textual conventions.
+ */
+export function estimateMergedTreeSize(
+  packedTree: PackedMibTree,
+  textualConventions: TextualConvention[] = []
+): number {
+  return estimateValueByteSize({
+    id: MERGED_TREE_RECORD_KEY,
+    packedTree,
+    textualConventions,
+  });
 }

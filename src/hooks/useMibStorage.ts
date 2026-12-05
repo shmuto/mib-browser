@@ -119,12 +119,17 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
   const publishState = useCallback((
     nextMibs: StoredMibData[],
     nextTree: MibNode[],
-    nextTcs: TextualConvention[] | undefined
+    nextTcs: TextualConvention[] | undefined,
+    nextTreeByteSize?: number
   ) => {
     setMibs([...nextMibs]);
     setMergedTree(nextTree);
     setTextualConventions(nextTcs);
-    getStorageInfo(nextMibs).then(setStorageInfo).catch(() => { /* usage figures are cosmetic */ });
+    if (nextTreeByteSize !== undefined) {
+      getStorageInfo(nextMibs, nextTreeByteSize)
+        .then(setStorageInfo)
+        .catch(() => { /* usage figures are cosmetic */ });
+    }
   }, []);
 
   // Load data
@@ -139,12 +144,12 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
       setMibs(loadedMibs);
 
       // Load merged tree
-      const { tree, textualConventions: storedTcs } = await loadMergedTree();
+      const { tree, textualConventions: storedTcs, byteSize: treeByteSize } = await loadMergedTree();
       setMergedTree(tree);
       setTextualConventions(storedTcs);
 
-      // Get storage info (reuse the MIBs already read above)
-      const info = await getStorageInfo(loadedMibs);
+      // Get storage info (reuse the MIBs and merged tree size already read above)
+      const info = await getStorageInfo(loadedMibs, treeByteSize);
       setStorageInfo(info);
     } catch (error) {
       console.error('Failed to load data:', error);
@@ -161,6 +166,7 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
     const allMibs = await getAllMibs();
     const mibsById = new Map(allMibs.map(mib => [mib.id, mib]));
     const changedIds = new Set<string>();
+    let storageUpdated = false;
 
     // Apply what the rebuild worked out to the records, and show the result
     const applyResult = (result: RebuildResult) => {
@@ -176,10 +182,19 @@ export function useMibStorage(options: UseMibStorageOptions = {}) {
         }
       }
 
-      publishState(allMibs, result.tree, result.textualConventions);
+      if (result.treeByteSize !== undefined) {
+        storageUpdated = true;
+      }
+      publishState(allMibs, result.tree, result.textualConventions, result.treeByteSize);
     };
 
     const result = await requestRebuild(allMibs, applyResult);
+
+    if (!storageUpdated) {
+      getStorageInfo(allMibs, result.treeByteSize)
+        .then(setStorageInfo)
+        .catch(() => { /* usage figures are cosmetic */ });
+    }
 
     // Persist only records whose bookkeeping actually changed (the worker has
     // already written the tree). Avoids rewriting megabytes of unchanged MIB

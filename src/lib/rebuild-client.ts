@@ -12,7 +12,7 @@
 import type { StoredMibData } from '../types/mib';
 import { runRebuild } from './rebuild';
 import type { RebuildInputMib, RebuildResult } from './rebuild';
-import { unpackTree } from './tree-codec';
+import { unpackTree, estimateMergedTreeSize } from './tree-codec';
 import type { RebuildRequest, RebuildResponse } from '../workers/rebuild.worker';
 
 type ResultHandler = (result: RebuildResult) => void;
@@ -123,9 +123,13 @@ function postRebuild(
 
       if (message.type === 'result') {
         const { type: _type, requestId: _id, packedTree, ...rest } = message;
+        const treeByteSize =
+          rest.treeByteSize ??
+          (rest.ok ? estimateMergedTreeSize(packedTree, rest.textualConventions) : 0);
         const result: RebuildResult = {
           ...rest,
           tree: unpackTree(packedTree),
+          treeByteSize,
         };
         received = result;
 

@@ -97,3 +97,105 @@ export function formatFileSize(bytes: number): string {
 
   return `${Math.round(bytes / Math.pow(k, i) * 100) / 100} ${sizes[i]}`;
 }
+
+function stringByteLength(str: string): number {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+/**
+ * Estimate the serialized byte size of a structured-cloneable value stored in
+ * IndexedDB (handles strings, numbers, TypedArrays, ArrayBuffers, Blobs,
+ * arrays, Maps, Sets, and plain objects without allocating intermediate copies).
+ */
+export function estimateValueByteSize(root: unknown): number {
+  let total = 0;
+  const stack: unknown[] = [root];
+  const seen = new WeakSet<object>();
+
+  while (stack.length > 0) {
+    const value = stack.pop();
+    if (value === null || value === undefined) continue;
+
+    const type = typeof value;
+    if (type === 'string') {
+      total += stringByteLength(value as string);
+    } else if (type === 'number' || type === 'bigint') {
+      total += 8;
+    } else if (type === 'boolean') {
+      total += 1;
+    } else if (type === 'object') {
+      const obj = value as object;
+      if (seen.has(obj)) continue;
+      seen.add(obj);
+
+      if (Array.isArray(obj)) {
+        for (let i = 0; i < obj.length; i++) {
+          const item = obj[i];
+          if (typeof item === 'string') {
+            total += stringByteLength(item);
+          } else if (typeof item === 'number' || typeof item === 'bigint') {
+            total += 8;
+          } else if (typeof item === 'boolean') {
+            total += 1;
+          } else if (item !== null && item !== undefined) {
+            stack.push(item);
+          }
+        }
+      } else if (ArrayBuffer.isView(obj)) {
+        total += obj.byteLength;
+      } else if (obj instanceof ArrayBuffer) {
+        total += obj.byteLength;
+      } else if (typeof Blob !== 'undefined' && obj instanceof Blob) {
+        total += obj.size;
+      } else if (obj instanceof Date) {
+        total += 8;
+      } else if (obj instanceof Map) {
+        obj.forEach((v, k) => {
+          stack.push(k, v);
+        });
+      } else if (obj instanceof Set) {
+        obj.forEach(v => {
+          stack.push(v);
+        });
+      } else {
+        const record = obj as Record<string, unknown>;
+        for (const key in record) {
+          if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+          const prop = record[key];
+          if (prop === undefined) continue;
+          total += stringByteLength(key);
+          if (typeof prop === 'string') {
+            total += stringByteLength(prop);
+          } else if (typeof prop === 'number' || typeof prop === 'bigint') {
+            total += 8;
+          } else if (typeof prop === 'boolean') {
+            total += 1;
+          } else if (prop !== null) {
+            stack.push(prop);
+          }
+        }
+      }
+    }
+  }
+
+  return total;
+}
