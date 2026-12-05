@@ -58,8 +58,8 @@ Small, handwritten MIB modules that each target an edge case hard to trigger wit
 The handwritten fixtures above are too small for performance profiling, and committing megabytes of synthetic MIBs would bloat the repository. Generate large corpora locally instead:
 
 ```bash
-node test-data/generate-large-corpus.mjs                # 60 modules × 200 objects (~12k nodes, ~2 MB)
-node test-data/generate-large-corpus.mjs 400 150        # 400 modules × 150 objects (~63k nodes, ~14 MB)
+node test-data/generate-large-corpus.mjs                # 60 modules × 200 objects (~12k nodes, ~4 MB)
+node test-data/generate-large-corpus.mjs 400 150        # 400 modules × 150 objects (~62k nodes, ~20 MB)
 node test-data/generate-large-corpus.mjs 10 50 /tmp/mib # Custom output directory
 ```
 

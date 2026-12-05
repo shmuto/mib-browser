@@ -90,15 +90,22 @@ function fingerprintContent(content: string): string {
   return `${len}:${h1 >>> 0}:${h2 >>> 0}:${h3 >>> 0}:${h4 >>> 0}`;
 }
 
-// Parsed modules from earlier in this session, keyed by MIB id. Only the file
-// that changed can have a different body, so the rest are reused. Held in
-// memory on purpose: a page reload does not rebuild - it renders the stored
-// tree - so persisting this would buy nothing and cost a serialization round trip.
+// Parsed modules from earlier rebuilds, keyed by MIB id. Only the file that
+// changed can have a different body, so the rest are reused. Held in memory on
+// purpose: a page reload does not rebuild - it renders the stored tree - so
+// persisting this would buy nothing and cost a serialization round trip.
+// In the worker it lives only as long as the worker does, which rebuild-client
+// shuts down after WORKER_IDLE_MS idle; the main-thread fallback clears it
+// after every rebuild.
 // Only a compact fingerprint (not the raw MIB text) is kept alongside each
 // parsed module.
 const parseCache = new Map<string, { fingerprint: string; module: ParsedModule }>();
 
-/** Seed the cache with a parse that has already been done elsewhere */
+/**
+ * Seed the cache with a parse that has already been done elsewhere.
+ * Not used by the upload path, which only validates files
+ * (validateMibContent) and leaves the full parse to the rebuild.
+ */
 export function primeParseCache(id: string, content: string, module: ParsedModule): void {
   parseCache.set(id, { fingerprint: fingerprintContent(content), module });
 }
