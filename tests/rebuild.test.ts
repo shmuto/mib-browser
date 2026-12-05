@@ -153,6 +153,53 @@ END`;
     expect(needs?.nodeCount).toBe(0);
   });
 
+  test('does not exclude importers when the imported module is loaded but lacks one anchor', async () => {
+    // Same shape as LibreNMS's ALCATEL-IND1-BASE: an AOS6 and an AOS7 copy
+    // of one module, where the loaded copy lacks an anchor that a module
+    // written for the other copy hangs off. That one importer has
+    // unplaceable definitions; the others that import the module are fine.
+    const otherVersionNeeds = `RB-OLDVER-MIB DEFINITIONS ::= BEGIN
+IMPORTS OBJECT-TYPE FROM SNMPv2-SMI
+        rbOnlyInOtherVersion FROM RB-BASE-MIB;
+rbOldVer OBJECT-TYPE
+    SYNTAX      INTEGER
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "its anchor is defined only in the other copy of RB-BASE-MIB"
+    ::= { rbOnlyInOtherVersion 1 }
+END`;
+    const fine = `RB-FINE-MIB DEFINITIONS ::= BEGIN
+IMPORTS OBJECT-TYPE FROM SNMPv2-SMI
+        rbAnchor FROM RB-BASE-MIB;
+rbFine OBJECT-TYPE
+    SYNTAX      INTEGER
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION "its anchor is in the loaded copy"
+    ::= { rbAnchor 3 }
+END`;
+
+    const result = await runRebuild({
+      mibs: [
+        { id: 'base5', fileName: 'rb-base5.txt', mibName: 'RB-BASE-MIB', content: BASE },
+        { id: 'oldver', fileName: 'rb-oldver.txt', mibName: 'RB-OLDVER-MIB', content: otherVersionNeeds },
+        { id: 'fine', fileName: 'rb-fine.txt', mibName: 'RB-FINE-MIB', content: fine },
+      ],
+    });
+
+    expect(result.ok).toBe(true);
+    // RB-BASE-MIB is loaded, so nothing is excluded as a missing dependency
+    expect(result.errorFiles).toEqual([]);
+    expect(result.files.every(f => f.missingDependencies === undefined)).toBe(true);
+
+    expect(result.files.find(f => f.id === 'fine')?.nodeCount).toBe(1);
+    expect(result.files.find(f => f.id === 'fine')?.error).toBeUndefined();
+
+    // The importer that needs the absent anchor says which one
+    expect(result.unplacedFiles).toEqual(['rb-oldver.txt']);
+    expect(result.files.find(f => f.id === 'oldver')?.error).toContain('rbOnlyInOtherVersion');
+  });
+
   test('reports differing definitions in two files of the same module, with the OID', async () => {
     const version = (description: string) => `RB-DUP-MIB DEFINITIONS ::= BEGIN
 IMPORTS OBJECT-TYPE, enterprises FROM SNMPv2-SMI;
