@@ -23,6 +23,20 @@ SNMP MIB ファイルをブラウザ上で閲覧・解析できるクライア�
 
 ---
 
+## プライバシーとアクセス解析
+
+読み込んだ MIB ファイルがブラウザの外に送られることはありません。解析はローカルで行われ、保存先もブラウザの IndexedDB だけです。
+
+公開サイト [shmuto.github.io/mib-browser](https://shmuto.github.io/mib-browser/) では、ページビューの計測に [Cloudflare Web Analytics](https://www.cloudflare.com/web-analytics/) を使用しています。これは **GitHub Pages での公開時のみ** 有効です。ローカル開発（`bun run dev`）、ご自身でのビルド、フォークにはアクセス解析は含まれません。
+
+- ビーコン（`static.cloudflareinsights.com/beacon.min.js`）はデプロイ時に `index.html` へ追加されるもので、アプリのコードには含まれません。アプリが MIB データをビーコンに渡すことはありません。
+- Cloudflare によると、Cookie や localStorage は使用せず、ページ読み込みのパフォーマンス情報（URL パス、リファラー、各種タイミング、Core Web Vitals）を送信します。詳細は Cloudflare の [Data origin and collection](https://developers.cloudflare.com/web-analytics/data-metrics/data-origin-and-collection/) と [RUM beacon](https://developers.cloudflare.com/speed/observatory/rum-beacon/) を参照してください。
+- コンテンツブロッカーでビーコンをブロックしても、アプリの動作には影響しません。
+
+メンテナー向け: デプロイ用ワークフローは、リポジトリ変数 `CF_BEACON_TOKEN`（Settings → Secrets and variables → Actions → Variables）が設定されているときだけビーコンを埋め込みます。変数を削除すればアクセス解析なしでデプロイされます。
+
+---
+
 ## 開発
 
 ```bash

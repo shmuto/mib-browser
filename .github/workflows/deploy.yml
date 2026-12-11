@@ -31,6 +31,11 @@ jobs:
 
       - name: Build
         run: bun run build
+        env:
+          # Cloudflare Web Analytics site token (repository variable). Only this
+          # workflow sets it, so only the GitHub Pages build carries the beacon.
+          # Leave the variable unset to deploy without analytics.
+          CF_BEACON_TOKEN: ${{ vars.CF_BEACON_TOKEN }}
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v5

@@ -23,6 +23,20 @@ Load any collection of MIB files to inspect them as a single, merged OID tree. E
 
 ---
 
+## Privacy and analytics
+
+Your MIB files never leave your browser: they are parsed locally and stored only in your browser's IndexedDB.
+
+The public site at [shmuto.github.io/mib-browser](https://shmuto.github.io/mib-browser/) uses [Cloudflare Web Analytics](https://www.cloudflare.com/web-analytics/) to count page views. This applies **only to that GitHub Pages deployment**. Local development (`bun run dev`), your own builds, and forks contain no analytics.
+
+- The beacon (`static.cloudflareinsights.com/beacon.min.js`) is added to `index.html` at deploy time and is not part of the app code; the app never passes MIB data to it.
+- According to Cloudflare, it sets no cookies and uses no localStorage, and it sends page-load performance data (URL path, referrer, timings, Core Web Vitals). See Cloudflare's [data origin and collection](https://developers.cloudflare.com/web-analytics/data-metrics/data-origin-and-collection/) and [RUM beacon](https://developers.cloudflare.com/speed/observatory/rum-beacon/) docs.
+- Content blockers that block the beacon do not affect the app.
+
+For maintainers: the deploy workflow injects the beacon only when the repository variable `CF_BEACON_TOKEN` is set (Settings → Secrets and variables → Actions → Variables). Remove the variable to deploy without analytics.
+
+---
+
 ## Development
 
 ```bash
