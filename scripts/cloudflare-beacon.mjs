@@ -28,7 +28,8 @@ export function readBeaconToken(raw) {
 }
 
 /**
- * The tag Cloudflare documents for manual installs, placed before </body>.
+ * The tag the Cloudflare dashboard's "Manage site" snippet gives (a module
+ * script, so it is deferred), placed before </body>.
  *
  * @param {string} token
  * @returns {import('vite').HtmlTagDescriptor}
@@ -37,7 +38,7 @@ export function beaconTag(token) {
   return {
     tag: 'script',
     attrs: {
-      defer: true,
+      type: 'module',
       src: BEACON_SRC,
       'data-cf-beacon': JSON.stringify({ token }),
     },
